@@ -12,6 +12,7 @@ const RELOAD = {
 	wireless: "wifi reload",
 	uhttpd: "/etc/init.d/uhttpd reload",
 	dhcp: "/etc/init.d/dnsmasq reload",
+	system: "/etc/init.d/sysntpd reload",
 };
 
 // --- provisioning ----------------------------------------------------------
@@ -23,7 +24,25 @@ export function provision(ctx) {
 	let uci = cursor(), dirty = {};
 
 	let set = (config, section, option, value) => {
-		if (uci.get(config, section) == null || uci.get(config, section, option) == "" + value)
+		if (uci.get(config, section) == null)
+			return;
+		if (type(value) == "array") {
+			let want = map(value, (v) => "" + v);
+			let cur = uci.get(config, section, option);
+			let have = cur == null ? [] : (type(cur) == "array" ? cur : [ "" + cur ]);
+			if (length(have) == length(want) && join("\n", have) == join("\n", want))
+				return;
+			core.info("provision %s.%s.%s=[%s]", config, section, option, join(" ", want));
+			if (!core.is_dry()) {
+				if (length(want))
+					uci.set(config, section, option, want);
+				else
+					uci.delete(config, section, option);
+			}
+			dirty[config] = true;
+			return;
+		}
+		if (uci.get(config, section, option) == "" + value)
 			return;
 		core.info("provision %s.%s.%s=%s", config, section, option, value);
 		if (!core.is_dry())
@@ -33,11 +52,14 @@ export function provision(ctx) {
 
 	for (let config, sections in spec.uci ?? {}) {
 		for (let section, opts in sections) {
-			// "@type[0]" addresses the first section of a type.
-			let m = match(section, /^@([a-z_-]+)\[0\]$/);
+			// "@type[0]" matches the first section; "@type[opt=val]" matches by option value.
+			let m = match(section, /^@([a-z_-]+)\[(0|([a-z0-9_]+)=([^]]+))\]$/);
 			if (m) {
 				section = null;
-				uci.foreach(config, m[1], (s) => { section ??= s[".name"]; });
+				uci.foreach(config, m[1], (s) => {
+					if (!section && (m[2] == "0" || "" + (s[m[3]] ?? "") == m[4]))
+						section = s[".name"];
+				});
 				if (!section)
 					continue;
 			}
@@ -55,30 +77,82 @@ export function provision(ctx) {
 		dirty.uhttpd = true;
 	}
 
+	let changed = keys(dirty);
 	if (!core.is_dry()) {
 		for (let config in keys(dirty)) {
 			uci.commit(config);
 			if (RELOAD[config])
 				core.act(RELOAD[config]);
 		}
-		for (let svc in spec.disable_services ?? [])
-			if (core.ok(sprintf("/etc/init.d/%s enabled", svc)))
-				core.act(sprintf("/etc/init.d/%s stop; /etc/init.d/%s disable", svc, svc));
-		if (length(keys(dirty)))
-			core.event("PROVISION %s", join(" ", keys(dirty)));
+		if (dirty.network && uci.get("network", "globals", "packet_steering") == "0" &&
+		    fs.stat("/usr/libexec/network/packet-steering.uc"))
+			core.act("/usr/libexec/network/packet-steering.uc 0");
 	}
-	return keys(dirty);
+	for (let svc in spec.disable_services ?? []) {
+		if (fs.stat("/etc/init.d/" + svc) && core.ok(sprintf("/etc/init.d/%s enabled", svc))) {
+			core.act(sprintf("/etc/init.d/%s stop; /etc/init.d/%s disable", svc, svc));
+			push(changed, svc);
+		}
+	}
+	// Services whose `stop` action has destructive side-effects (e.g. arpbind toggles
+	// ARP off/on across all netdevs): remove boot rc.d symlink without calling stop.
+	for (let svc in spec.disable_only_services ?? []) {
+		if (fs.stat("/etc/init.d/" + svc) && core.ok(sprintf("/etc/init.d/%s enabled", svc))) {
+			core.act(sprintf("/etc/init.d/%s disable", svc));
+			push(changed, svc);
+		}
+	}
+	// /sbin/hotplug-call sources every regular file in /etc/hotplug.d/<type>/* regardless
+	// of permissions or extension, so conflicting hooks (e.g. 50-arpbind) must be unlinked.
+	for (let f in spec.remove_files ?? []) {
+		if (fs.stat(f)) {
+			core.info("provision remove %s", f);
+			if (!core.is_dry())
+				fs.unlink(f);
+			push(changed, f);
+		}
+	}
+	if ("bridger" in (spec.disable_services ?? [])) {
+		let qraw = core.sh("tc -j qdisc show");
+		if (qraw.code == 0 && length(trim(qraw.out))) {
+			try {
+				for (let q in json(qraw.out) ?? []) {
+					if (q.kind == "clsact" && length(q.dev ?? "")) {
+						core.act("tc qdisc del dev " + core.shq(q.dev) + " clsact");
+						push(changed, "clsact:" + q.dev);
+					}
+				}
+			}
+			catch (e) {}
+		}
+	}
+	if (!core.is_dry()) {
+		for (let coref in fs.glob("/tmp/*.core"))
+			fs.unlink(coref);
+		if (length(changed))
+			core.event("PROVISION %s", join(" ", changed));
+	}
+	return changed;
 };
 
 // --- per-device knobs ------------------------------------------------------
 
-function steer(dev) {
+function steer(dev, rps_mask, ncpu) {
+	// Skip RPS on stacked macvlan/bridge/DSA devices whose lower hardware NIC already steered the skb.
+	let stacked = length(fs.glob("/sys/class/net/" + dev + "/lower_*")) > 0;
+	let mask = stacked ? "0" : rps_mask;
+	let flow = stacked ? 0 : 4096;
 	for (let q in fs.glob("/sys/class/net/" + dev + "/queues/rx-*")) {
-		core.knob(q + "/rps_cpus", "f");
-		core.knob(q + "/rps_flow_cnt", 4096);
+		core.knob(q + "/rps_cpus", mask);
+		core.knob(q + "/rps_flow_cnt", flow);
 	}
-	for (let q in fs.glob("/sys/class/net/" + dev + "/queues/tx-*"))
-		core.knob(q + "/xps_cpus", "f");
+	let txqs = sort(fs.glob("/sys/class/net/" + dev + "/queues/tx-*"));
+	let all_mask = sprintf("%x", (1 << max(1, ncpu)) - 1);
+	for (let q in txqs) {
+		let m = (!stacked && ncpu > 1 && length(txqs) >= ncpu) ? match(q, /tx-([0-9]+)$/) : null;
+		let xmask = m ? sprintf("%x", 1 << (int(m[1]) % ncpu)) : all_mask;
+		core.knob(q + "/xps_cpus", xmask);
+	}
 }
 
 function irq_affinity(spec) {
@@ -95,12 +169,31 @@ function irq_affinity(spec) {
 	}
 }
 
-function aql(limits) {
+const AQL_AC_IDX = { VO: "0", VI: "1", BE: "2", BK: "3" };
+
+function aql(limits, threshold) {
+	if (int(threshold ?? 0) > 0) {
+		for (let tf in fs.glob("/sys/kernel/debug/ieee80211/phy*/aql_threshold"))
+			core.knob(tf, int(threshold));
+	}
+	if (!length(keys(limits ?? {})))
+		return;
 	for (let f in fs.glob("/sys/kernel/debug/ieee80211/phy*/aql_txq_limit")) {
-		if (core.is_dry())
-			continue;
-		for (let ac, lim in limits)
-			fs.writefile(f, sprintf("%s %d %d", ac, lim[0], lim[1]));
+		let cur = {};
+		for (let line in split(fs.readfile(f) ?? "", "\n")) {
+			let m = match(trim(line), /^(VO|VI|BE|BK)[[:space:]]+([0-9]+)[[:space:]]+([0-9]+)$/);
+			if (m)
+				cur[AQL_AC_IDX[m[1]]] = m[2] + " " + m[3];
+		}
+		for (let ac, lim in limits) {
+			let want = sprintf("%d %d", lim[0], lim[1]);
+			if (cur["" + ac] == want)
+				continue;
+			if (core.is_dry())
+				warn(sprintf("would set %s ac %s = %s\n", f, ac, want));
+			else
+				fs.writefile(f, ac + " " + want);
+		}
 	}
 }
 
@@ -190,20 +283,82 @@ function shaper(cfg, lan) {
 
 // --- entry point -----------------------------------------------------------
 
+// Clamp GSO/GRO super-packet size on 10/100 Mbit copper uplinks (4500B = 0.36ms
+// serialization on WAN/strands vs 5.24ms for 64KB GSO, and 9000B on LAN/GRO to
+// preserve Wi-Fi 6 A-MPDU while preventing 64KB fq_codel quantum bursts).
+// Restores kernel 65536B defaults automatically on gigabit+ uplinks.
+function clamp_gso(cfg, lan, strands, links) {
+	let dev = cfg.device, sys = "/sys/class/net/" + dev;
+	if (!fs.stat(sys))
+		return;
+	let speed = int(core.read(sys + "/speed") ?? "0");
+	let slow = cfg.mode != "off" && (speed == 10 || speed == 100);
+	if (!slow && !(speed > 100))
+		return;
+	let wan_gso = slow ? 4500 : 65536;
+	let lan_gso = slow ? 9000 : 65536;
+	let wan_gro = slow ? 9000 : 65536;
+	let raw = core.sh("ip -d -j link show");
+	if (raw.code != 0)
+		return;
+	let info = {};
+	try {
+		for (let row in json(raw.out) ?? [])
+			if (row.ifname)
+				info[row.ifname] = row;
+	}
+	catch (e) {
+		return;
+	}
+	let cmds = [];
+	let want_gso = (d, lim) => {
+		let r = info[d];
+		if (!r)
+			return;
+		if (r.gso_max_size != lim || (r.gso_ipv4_max_size != null && r.gso_ipv4_max_size != lim))
+			push(cmds, sprintf("ip link set dev %s gso_max_size %d%s",
+				core.shq(d), lim, r.gso_ipv4_max_size != null ? sprintf(" gso_ipv4_max_size %d", lim) : ""));
+	};
+	let want_gro = (d, lim) => {
+		let r = info[d];
+		if (!r)
+			return;
+		if (r.gro_max_size != lim || (r.gro_ipv4_max_size != null && r.gro_ipv4_max_size != lim))
+			push(cmds, sprintf("ip link set dev %s gro_max_size %d%s",
+				core.shq(d), lim, r.gro_ipv4_max_size != null ? sprintf(" gro_ipv4_max_size %d", lim) : ""));
+	};
+	for (let d in uniq([ dev, ...map(strands ?? [], (s) => s.dev) ]))
+		if (d in links)
+			want_gso(d, wan_gso);
+	if (lan && (lan in links))
+		want_gso(lan, lan_gso);
+	for (let d in uniq([ "eth0", dev ]))
+		if (d in links)
+			want_gro(d, wan_gro);
+	if (length(cmds))
+		core.act(join(" &&\n", cmds));
+}
+
 export function apply(ctx) {
 	let cfg = ctx.cfg, spec = core.load_json(PROVISION, {});
-	let devs = uniq([ "eth0", ...cfg.main.lan_dev, ...map(ctx.strands, (s) => s.dev) ]);
+	let bridge_lowers = [];
+	for (let ld in cfg.main.lan_dev ?? [])
+		for (let lp in fs.glob("/sys/class/net/" + ld + "/lower_*"))
+			push(bridge_lowers, replace(lp, /^.*\/lower_/, ""));
+	let devs = uniq([ "eth0", ...cfg.main.lan_dev, ...(cfg.wifi?.ap ?? []), ...bridge_lowers, ...map(ctx.strands, (s) => s.dev) ]);
+	let ncpu = max(1, length(fs.glob("/sys/devices/system/cpu/cpu[0-9]*")));
+	let rps_mask = ncpu >= 4 ? "e" : sprintf("%x", (1 << ncpu) - 1);
 	for (let dev in devs) {
 		if (!(dev in ctx.facts.links))
 			continue;
-		steer(dev);
+		steer(dev, rps_mask, ncpu);
 		if (!cfg.main.ipv6)
 			core.knob(sprintf("/proc/sys/net/ipv6/conf/%s/disable_ipv6", dev), 1);
 	}
 	irq_affinity(spec.irq_affinity ?? {});
-	if (ctx.boot)
-		aql(spec.aql_txq_limit ?? {});
+	aql(spec.aql_txq_limit ?? {}, spec.aql_threshold);
 	shaper(cfg.shaper, cfg.main.lan_dev[0]);
+	clamp_gso(cfg.shaper, cfg.main.lan_dev[0], ctx.strands, ctx.facts.links);
 };
 
 export function conntrack() {

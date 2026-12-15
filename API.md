@@ -1,4 +1,4 @@
-# Prism 5.9 — Frontend HTTP / ubus API Specification
+# Prism 6.1 — Frontend HTTP / ubus API Specification
 
 This document defines the complete backend API contract exposed by `prismd` (`usr/share/prism/mod/api.uc`) over OpenWrt `uhttpd-mod-ubus` (`POST /ubus`). It is designed as the authoritative reference for the modular `/www/prism/` frontend (`index.html`, `css/`, `js/`).
 
@@ -76,7 +76,7 @@ All requests are sent as HTTP `POST` to `/ubus` with `Content-Type: application/
 
 ```typescript
 interface PrismStatusResponse {
-  version: string;          // "5.9.1"
+  version: string;          // "6.1.1"
   ts: number;               // Current Unix timestamp (seconds)
   reconciled: number;       // Timestamp of last full `prism reconcile` pass
   ok: boolean;              // True if all `fail`-level doctor checks pass
@@ -305,6 +305,7 @@ interface LanDevice {
   relay?: string;           // Persisted manual group selection
   mac: string;              // Lowercase MAC address, e.g. "aa:bb:cc:dd:ee:ff"
   ip: string;               // Observed IPv4 address, last recorded address for offline profiles, or ""
+  ips?: string[];           // All distinct IPv4 addresses across bound MACs (primary IP first)
   host: string;             // DHCP hostname or ""
   name: string;             // User-assigned name (falls back to DHCP hostname)
   named: boolean;           // True if explicitly named by the user in UCI
@@ -320,7 +321,7 @@ interface LanDevice {
 ```
 > **Device Policy Semantics**:
 > - `"auto"`: Forced-tunnel destinations precede domestic direct destinations. Remaining traffic uses the device’s selected relay group.
-> - `"game"`: Gives new direct connections from this MAC the VIP strand and HTB class `1:10`. At 50 MB the kernel clears the priority bit and preserves the established route.
+> - `"game"`: Gives new direct connections from this MAC the VIP strand and HTB class `1:10`. Bulk flows exceeding 8 MB with packets `> 800 B` clear the `0x100` priority bit while small-packet gaming/VoIP streams stay in `1:10` and preserve the established route.
 > - `"direct"`: Forces all traffic from this MAC to go direct (bypasses `mihomo` tunnel).
 > - `"tunnel"`: Forces all traffic from this MAC into `mihomo` tunnel (even domestic IPs).
 > - `"block"`: Blocks internet access for this MAC while keeping the router LAN UI reachable.
@@ -334,8 +335,9 @@ interface PrismTunnelResponse {
   reachable: boolean;       // True if mihomo external-controller answered
   selected: string;         // Most frequent effective relay across device selectors
   tw_home: string;          // Manual selection in TW-HOME
+  tw_home_choices: string[];// Candidate relay names valid inside the TW-HOME selector group
   auto: string;             // Alias for tw_home
-  groups: Array<{ uid: string; group_name: string; anchor_mac: string; port: number; now: string }>;
+  groups: Array<{ uid: string; group_name: string; anchor_mac: string; port: number; policy?: string; now: string }>;
   dashboard: string;        // URL to Zashboard UI, e.g. "http://192.168.16.1:9090/ui/"
   relays: Array<{
     name: string;           // Group or proxy name
@@ -527,7 +529,7 @@ All write endpoints return `{ "ok": boolean, "error"?: string }` with any additi
 | `reconcile` | `{}` | Triggers an immediate `prism reconcile` pass. |
 | `configure` | `{ "set": Record<string, string \| number> }` | Validates and commits one or more `TUNABLE` settings to `/etc/config/prism`. Atomic: rejects the entire batch if any key is invalid or out of bounds. |
 | `device` | `{ "mac": string, "name": string, "policy": "auto" \| "game" \| "direct" \| "tunnel" \| "block" }` | Updates a LAN client's display name and/or routing policy. If reset to `name: ""` and `policy: "auto"`, removes the UCI entry cleanly. |
-| `select` | `{ "name": string, "group"?: string }` | Selects a member of TW-HOME or the specified device group (UID or group name). Persists the confirmed choice in `/etc/prism/state/device_relays.json`. |
+| `select` | `{ "name": string, "group"?: string }` | Selects a member of TW-HOME or the specified device group (UID or group name). Persists the confirmed choice in `/etc/prism/state/device_relays.json` (including for `"block"` profiles whose Mihomo listener is suspended). |
 | `claim` | `{ "mac": string, "action": "new" \| "merge" \| "forget", "target_uid"?: string, "alias"?: string, "policy"?: string, "relay"?: string }` | Enrolls, merges or removes a device identity. |
 | `reload` | `{}` | Refreshes the daemon's UCI settings. |
 | `led_demo`, `led_color` | `{}` or `{ "r": number, "g": number, "b": number, "target"?: string, "ttl"?: number }` | Controls the LEDs. |

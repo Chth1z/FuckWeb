@@ -6,7 +6,7 @@
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
-  <title>PRISM v5.9.1 · Optical Spectrum &amp; Privacy Router</title>
+  <title>PRISM v6.1.1 · Optical Spectrum &amp; Privacy Router</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 24'%3E%3Crect width='32' height='24' rx='5' fill='%2305070d'/%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23ef4444'/%3E%3Cstop offset='.2' stop-color='%23f97316'/%3E%3Cstop offset='.38' stop-color='%23facc15'/%3E%3Cstop offset='.55' stop-color='%2322c55e'/%3E%3Cstop offset='.72' stop-color='%2306b6d4'/%3E%3Cstop offset='.86' stop-color='%233b82f6'/%3E%3Cstop offset='1' stop-color='%238b5cf6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 14L11.5 10.2' stroke='%23fff' stroke-width='1.5'/%3E%3Cpolygon points='19.5,8.7 32,10.6 32,16.6 21.8,12.5' fill='url(%23g)'/%3E%3Cpolygon points='16,2.2 25.8,19.2 6.2,19.2' fill='%2304070e' stroke='%239ec8d8' stroke-width='1.1'/%3E%3C/svg%3E">
   <script>
   (function(){
@@ -31,19 +31,19 @@
     r.classList.add('prism-cold');
   })();
   </script>
-  <link rel="stylesheet" href="css/tokens.css?v=5.9.1">
-  <link rel="stylesheet" href="css/layout.css?v=5.9.1">
-  <link rel="stylesheet" href="css/components.css?v=5.9.1">
-  <link rel="modulepreload" href="js/main.js?v=5.9.1">
-  <link rel="modulepreload" href="js/state.js?v=5.9.1">
-  <link rel="modulepreload" href="js/dom.js?v=5.9.1">
-  <link rel="modulepreload" href="js/api.js?v=5.9.1">
-  <link rel="modulepreload" href="js/canvas/prism.js?v=5.9.1">
-  <link rel="modulepreload" href="js/canvas/oscilloscope.js?v=5.9.1">
-  <link rel="modulepreload" href="js/views/overview.js?v=5.9.1">
-  <link rel="modulepreload" href="js/views/spectrum.js?v=5.9.1">
-  <link rel="modulepreload" href="js/views/blueprint.js?v=5.9.1">
-  <link rel="modulepreload" href="js/views/clients.js?v=5.9.1">
+  <link rel="stylesheet" href="css/tokens.css?v=6.1.1">
+  <link rel="stylesheet" href="css/layout.css?v=6.1.1">
+  <link rel="stylesheet" href="css/components.css?v=6.1.1">
+  <link rel="modulepreload" href="js/main.js?v=6.1.1">
+  <link rel="modulepreload" href="js/state.js?v=6.1.1">
+  <link rel="modulepreload" href="js/dom.js?v=6.1.1">
+  <link rel="modulepreload" href="js/api.js?v=6.1.1">
+  <link rel="modulepreload" href="js/canvas/prism.js?v=6.1.1">
+  <link rel="modulepreload" href="js/canvas/oscilloscope.js?v=6.1.1">
+  <link rel="modulepreload" href="js/views/overview.js?v=6.1.1">
+  <link rel="modulepreload" href="js/views/spectrum.js?v=6.1.1">
+  <link rel="modulepreload" href="js/views/blueprint.js?v=6.1.1">
+  <link rel="modulepreload" href="js/views/clients.js?v=6.1.1">
 </head>
 <body>
   <div class="app-shell">
@@ -122,7 +122,7 @@
           </svg>
         </span>
         <span class="brand-name">PRISM</span>
-        <span class="brand-sub"><span id="hdr-ver">v5.9.1</span> · <span id="hdr-ip">192.168.16.1</span></span>
+        <span class="brand-sub"><span id="hdr-ver">v6.1.1</span> · <span id="hdr-ip">192.168.16.1</span></span>
       </div>
 
       <nav class="nav-tabs" aria-label="Primary">
@@ -198,7 +198,7 @@
           <canvas id="topo"></canvas>
 
           <div id="ov-hud-tl" class="corner-hud tl">
-            <div id="ov-ver" class="corner-tag">PRISM v5.9.1 · DISPERSION FLUX</div>
+            <div id="ov-ver" class="corner-tag">PRISM v6.1.1 · DISPERSION FLUX</div>
             <div class="corner-rate-row">
               <span id="ov-down" class="corner-rate-main">0 Mbps</span>
               <span id="ov-up" class="corner-rate-up">↑ 0 Mbps</span>
@@ -416,7 +416,7 @@
                     <div class="bp-kv-cell"><span class="k">站點籠</span><span id="bp-site-name" class="v">auto</span></div>
                   </div>
                   <div id="bp-pregate-rules" class="bp-inline-summary">
-                    <span class="c-sec">IPv6 drop · DoT:853 drop</span>
+                    <span class="c-sec">IPv6 drop · DoT:853 reject</span>
                     <span class="c-spectrum t-strong shrink-0">fail-closed</span>
                   </div>
                 </div>
@@ -460,7 +460,7 @@
                 <div class="bp-node-head">
                   <div>
                     <div class="bp-card-title c-red">@vip_lane · 極速光道</div>
-                    <div class="bp-card-sub">0x100 · ≤256B極微/DSCP · ≥50MB降階</div>
+                    <div class="bp-card-sub">0x100 · ≤400B限速/DSCP · 大包≥8MB降階</div>
                   </div>
                   <div class="bp-head-kpi">
                     <span id="bp-vip-rate" class="bp-live-rate c-red">0 bps</span>
@@ -477,8 +477,8 @@
                     <div class="bp-kv-cell"><span class="k">時延丟包</span><span id="bp-vip-rtt" class="v">— ms · 0%</span></div>
                     <div class="bp-kv-cell"><span class="k">累計下行</span><span id="bp-vip-down" class="v c-red">0 B</span></div>
                     <div class="bp-kv-cell"><span class="k">累計上行</span><span id="bp-vip-up" class="v c-red">0 B</span></div>
-                    <div class="bp-kv-cell"><span class="k">VIP端口</span><span id="bp-vip-ports" class="v">123,3478,5349</span></div>
-                    <div class="bp-kv-cell"><span class="k">峰值/配額</span><span id="bp-vip-quota" class="v">&lt;50MB 優先</span></div>
+                    <div class="bp-kv-cell"><span class="k">准入判據</span><span id="bp-vip-ports" class="v">≤400B · DSCP/:22</span></div>
+                    <div class="bp-kv-cell"><span class="k">峰值/配額</span><span id="bp-vip-quota" class="v">&lt;8MB 大包降階</span></div>
                   </div>
                 </div>
                 <div class="bp-node-foot bp-node-foot-rule">
@@ -508,6 +508,7 @@
                   <div class="bp-tun-node-row">
                     <span class="c-muted shrink-0">TW-HOME</span>
                     <span id="bp-tun-desc" class="bp-tun-node-name c-bright">—</span>
+                    <select id="bp-tun-select" class="bp-input bp-relay-select" aria-label="切換 TW-HOME 主中繼" title="切換 TW-HOME 預設主中繼" style="display:none"></select>
                     <span id="bp-tun-bytes" class="c-mint t-num shrink-0">0 B</span>
                   </div>
                   <div id="bp-tun-chain" class="bp-kv-strip cols-2">
@@ -574,7 +575,7 @@
                 <div class="bp-node-head">
                   <div>
                     <div class="bp-card-title"><span class="c-spectrum">3-BAND HTB + FQ_CODEL</span></div>
-                    <div class="bp-card-sub">postrouting · ≤256B 極微封包零延遲</div>
+                    <div class="bp-card-sub">postrouting · 控制幀≤128B 零亂序</div>
                   </div>
                   <div class="bp-head-kpi">
                     <span id="bp-qos-rate" class="bp-live-rate c-bright">0 bps</span>
@@ -585,12 +586,12 @@
                 <div class="qos-band-col">
                   <div id="bp-qos-10" class="qos-band-chip" style="--qb-rgb:242,90,90">
                     <div class="qos-band-head">
-                      <span class="c-red qos-band-title">1:10 · Prio0 (VIP / ≤256B)</span>
+                      <span class="c-red qos-band-title">1:10 · Prio0 (VIP / 控制幀)</span>
                       <span id="bp-qos-10-rate" class="c-red qos-band-rate">0 bps</span>
                     </div>
                     <span id="bp-qos-10-bar" class="seg-meter"></span>
                     <div class="qos-band-head sub">
-                      <span class="c-sec">極速信標 · UDP / SYN·ACK / DNS</span>
+                      <span class="c-sec">極速信標 · VIP / SYN·FIN / DNS</span>
                       <span id="bp-qos-10-sub" class="c-muted">fq_codel 2ms</span>
                     </div>
                   </div>
@@ -602,7 +603,7 @@
                     </div>
                     <span id="bp-qos-20-bar" class="seg-meter"></span>
                     <div class="qos-band-head sub">
-                      <span class="c-sec">分流隧道 / 互動突發</span>
+                      <span class="c-sec">分流隧道 (@relay_ports) / 互動突發</span>
                       <span id="bp-qos-20-sub" class="c-muted">interactive</span>
                     </div>
                   </div>
@@ -621,8 +622,8 @@
                 </div>
 
                 <div class="bp-kv-strip cols-2">
-                  <div class="bp-kv-cell"><span class="k">整形演算法</span><span class="v c-bright">htb + fq_codel</span></div>
-                  <div class="bp-kv-cell"><span class="k">小包/大流</span><span class="v">≤256B / ≥64MB</span></div>
+                  <div class="bp-kv-cell"><span class="k">整形演算法</span><span class="v c-bright">HTB+fq_codel</span></div>
+                  <div class="bp-kv-cell"><span class="k">控制/大流</span><span class="v">≤128B / 64M</span></div>
                   <div class="bp-kv-cell"><span class="k">ICMP/DNS</span><span class="v c-red">→ 1:10 優先</span></div>
                   <div class="bp-kv-cell"><span class="k">SYN鉗制</span><span id="bp-qos-mss-kv" class="v">MSS 1440</span></div>
                 </div>
@@ -667,7 +668,7 @@
                   <div class="uplink-meter-row">
                     <div class="uplink-meter-head">
                       <span class="c-sec">Conntrack 狀態表佔用</span>
-                      <span id="bp-up-ct-txt" class="c-bright t-strong t-num">0 / 65536</span>
+                      <span id="bp-up-ct-txt" class="c-bright t-strong t-num">0 / 32,768</span>
                     </div>
                     <span id="bp-up-ct-bar" class="seg-meter"></span>
                   </div>
@@ -698,7 +699,7 @@
 
                 <div class="bp-node-foot bp-node-foot-rule">
                   <span class="row-inline"><span class="run-dot spectrum"></span><span class="c-sec">fw4 masquerade active</span></span>
-                  <span id="bp-up-ver" class="c-muted shrink-0">PRISM 5.9.1</span>
+                  <span id="bp-up-ver" class="c-muted shrink-0">PRISM 6.1.1</span>
                 </div>
               </div>
             </div>
@@ -890,7 +891,7 @@
   <!-- Admin Auth Modal -->
   <div id="scrim" class="modal-scrim" role="dialog" aria-modal="true" aria-labelledby="modal-ver">
     <div class="modal-box">
-      <div id="modal-ver" class="c-spectrum auth-title">PRISM v5.9.1 · 系統管理認證</div>
+      <div id="modal-ver" class="c-spectrum auth-title">PRISM v6.1.1 · 系統管理認證</div>
       <div class="c-sec auth-sub">通過 OpenWrt ubus /rpcd 建立加密管理會話</div>
       <form id="login-form" class="auth-form">
         <div>
@@ -912,6 +913,6 @@
 
   <div id="toast" class="toast-bar"></div>
 
-  <script type="module" src="js/main.js?v=5.9.1"></script>
+  <script type="module" src="js/main.js?v=6.1.1"></script>
 </body>
 </html>

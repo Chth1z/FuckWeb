@@ -93,7 +93,7 @@ function build(ctx) {
 	let classify = [ rule("ether saddr @dev_block", "drop", "device-block") ];
 	push(classify, rule("ether saddr . ip saddr != @verified_pairs", "drop", "unverified-drop"));
 	if (tun.on)
-		push(classify, rule("ip daddr . meta l4proto . th dport @relay_ports", "goto direct_ok", "relay"));
+		push(classify, rule("meta l4proto { tcp, udp } ip daddr . meta l4proto . th dport @relay_ports", "goto direct_ok", "relay"));
 	if (c.quic == "reject")
 		push(classify, rule("udp dport 443", "reject with icmpx type admin-prohibited", "quic"));
 	if (tun.on) {
@@ -110,7 +110,7 @@ function build(ctx) {
 	}
 
 	// Per-device TProxy isolation: each enrolled profile goes strictly to its bound listener port.
-	let divert = [];
+	let divert = [ 'meta l4proto icmp counter drop comment "foreign-icmp-drop"' ];
 	let sorted_prof = sort(slice(idp.profiles ?? []), (a, b) => (a.port ?? 0) - (b.port ?? 0));
 	for (let p in sorted_prof) {
 		if (p.policy == "block" || !p.port)
@@ -130,8 +130,9 @@ function build(ctx) {
 	// Low byte of conntrack mark = strand ID (1..21); bit 0x100 = VIP realtime lane.
 	let w = ctx.weave, lay = [], lay_out = [];
 	if (w.slots > 0) {
-		// Demote bulky >50 MB flows out of 1:10 VIP QoS without altering the strand byte (preserves NAT).
-		let evict = "ct mark and 0x100 != 0 ct bytes >= 50000000 ct mark set ct mark and 0xfffffeff";
+		// Demote bulky large-packet flows (>8 MB, >800 B) out of 1:10 VIP QoS while
+		// preserving small-packet gaming/VoIP sessions indefinitely (and keeping NAT strand).
+		let evict = "ct mark and 0x100 != 0 ct bytes >= 8000000 meta length > 800 ct mark set ct mark and 0xfffffeff";
 		let known = "ct mark and 0xff != 0 meta mark set ct mark and 0xff return";
 		let apply = "meta mark set ct mark and 0xff";
 		let spread = sprintf("ct mark set numgen inc mod %d map @pattern", w.slots);
@@ -142,7 +143,7 @@ function build(ctx) {
 			let vip_set = sprintf("ct mark set numgen inc mod %d map @vip_lane", length(w.vip));
 			push(lay,
 				"ct state new ether saddr @dev_game " + vip_set,
-				"ct state new meta l4proto udp th dport != { 80, 443 } meta length < 800 " + vip_set,
+				"ct state new meta l4proto udp th dport != { 80, 443 } meta length <= 400 update @udp_vip_meter { ip saddr limit rate 12/minute burst 6 packets } " + vip_set,
 				"ct state new ip dscp { ef, cs4, cs5, cs6, cs7 } " + vip_set,
 				"ct state new meta l4proto tcp th dport 22 " + vip_set
 			);
@@ -210,69 +211,72 @@ function carry_dynamic() {
 }
 
 function apply_nft(ctx) {
-	let units = build(ctx);
-	let seen = ctx.st.nft ?? {};
-	let alive = core.ok("nft list chain " + NFT + " prerouting");
-	let full = ctx.force || !alive || seen.base != units[0].digest;
+	let run_tx = () => {
+		if (!core.is_dry() && ctx.identity && identity.fresh_pairs)
+			ctx.identity.pairs = identity.fresh_pairs(ctx.cfg, ctx.identity);
+		let units = build(ctx);
+		let seen = ctx.st.nft ?? {};
+		let alive = core.ok("nft list chain " + NFT + " prerouting");
+		let full = ctx.force || !alive || seen.base != units[0].digest;
 
-	let script = "", changed = [], digests = {};
-	if (full) {
-		script += "table " + NFT + "\ndelete table " + NFT + "\n" + units[0].text();
-		if (alive)
-			script += carry_dynamic();
-	}
-	for (let u in units) {
-		digests[u.name] = u.digest;
-		if (u.name == "base" || !(full || seen[u.name] != u.digest))
-			continue;
-		script += u.text();
-		push(changed, u.name);
-	}
-	// The pattern and vip_lane maps belong to the weave. They ride along only
-	// when emptied by a rebuild or no longer valid for the healthy set.
-	let prev_vip = weave.current_vip();
-	let lay_pattern = full || ctx.weave.repair;
-	if (lay_pattern) {
-		script += weave.script("pattern", ctx.weave.pattern);
-		script += weave.script("vip_lane", ctx.weave.vip);
-	}
-	let guard_text = guard.plan(ctx);
-	script += guard_text;
-	if (!length(script))
-		return true;
-
-	let file = core.outpath("ruleset.nft");
-	assert(core.write_atomic(file, script), "cannot stage nft transaction");
-	let r = core.sh((core.is_dry() ? "nft -c -f " : "nft -f ") + file);
-	if (r.code != 0) {
-		core.err("nft rejected %s: %s", file, trim(r.out));
-		return false;
-	}
-	if (core.is_dry()) {
-		warn(sprintf("nft: %s valid (%s) -> %s\n", full ? "full rebuild" : "update", join(" ", changed), file));
-		return true;
-	}
-	if (length(guard_text)) {
-		assert(core.write_atomic(core.RUN + "/guard.nft", guard_text), "cannot record applied guard");
-		core.event("GUARD updated (fail_open=0)");
-	}
-	ctx.st.nft = digests;
-	if (lay_pattern) {
-		let prev_id = (prev_vip[0] ?? 0) & 0xff;
-		let next_id = (ctx.weave.vip[0] ?? 0) & 0xff;
-		if (!full && prev_id > 0 && next_id > 0 && prev_id != next_id) {
-			let find_s = (id) => filter(ctx.strands ?? [], (s) => s.id == id)[0];
-			let ps = find_s(prev_id), ns = find_s(next_id);
-			let nms = int(((ns?.ttfb ?? 0) * 1000) + 0.5);
-			core.event("VIP %s -> %s (%dms)", ps?.dev ?? ("#" + prev_id), ns?.dev ?? ("#" + next_id), nms);
+		let script = "", changed = [], digests = {};
+		if (full) {
+			script += "table " + NFT + "\ndelete table " + NFT + "\n" + units[0].text();
+			if (alive)
+				script += carry_dynamic();
 		}
-		weave.remember(ctx.weave.pattern, ctx.weave.vip);
-	}
-	if (full)
-		core.event("NFT rebuilt");
-	else if (length(changed))
-		core.event("NFT updated %s", join(" ", changed));
-	return true;
+		for (let u in units) {
+			digests[u.name] = u.digest;
+			if (u.name == "base" || !(full || seen[u.name] != u.digest))
+				continue;
+			script += u.text();
+			push(changed, u.name);
+		}
+		// The pattern and vip_lane maps belong to the weave. They ride along only
+		// when emptied by a rebuild or no longer valid for the healthy set.
+		let prev_vip = weave.current_vip();
+		let lay_pattern = full || ctx.weave.repair;
+		if (lay_pattern) {
+			script += weave.script("pattern", ctx.weave.pattern);
+			script += weave.script("vip_lane", ctx.weave.vip);
+		}
+		let gp = guard.plan(ctx);
+		if (gp)
+			script += gp.nft;
+		if (!length(script))
+			return true;
+
+		let file = core.outpath("ruleset.nft");
+		assert(core.write_atomic(file, script), "cannot stage nft transaction");
+		let r = core.sh((core.is_dry() ? "nft -c -f " : "nft -f ") + file);
+		if (r.code != 0) {
+			core.err("nft rejected %s: %s", file, trim(r.out));
+			return false;
+		}
+		if (core.is_dry()) {
+			warn(sprintf("nft: %s valid (%s) -> %s\n", full ? "full rebuild" : "update", join(" ", changed), file));
+			return true;
+		}
+		guard.commit(gp);
+		ctx.st.nft = digests;
+		if (lay_pattern) {
+			let prev_id = (prev_vip[0] ?? 0) & 0xff;
+			let next_id = (ctx.weave.vip[0] ?? 0) & 0xff;
+			if (!full && prev_id > 0 && next_id > 0 && prev_id != next_id) {
+				let find_s = (id) => filter(ctx.strands ?? [], (s) => s.id == id)[0];
+				let ps = find_s(prev_id), ns = find_s(next_id);
+				let nms = int(((ns?.ttfb ?? 0) * 1000) + 0.5);
+				core.event("VIP %s -> %s (%dms)", ps?.dev ?? ("#" + prev_id), ns?.dev ?? ("#" + next_id), nms);
+			}
+			weave.remember(ctx.weave.pattern, ctx.weave.vip);
+		}
+		if (full)
+			core.event("NFT rebuilt");
+		else if (length(changed))
+			core.event("NFT updated %s", join(" ", changed));
+		return true;
+	};
+	return core.is_dry() ? run_tx() : identity.with_identity_lock(run_tx);
 }
 
 // --- policy routing --------------------------------------------------------

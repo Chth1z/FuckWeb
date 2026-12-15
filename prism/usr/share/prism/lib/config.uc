@@ -74,14 +74,15 @@ const SCHEMA = {
 		cn_upstream: [
 			"https://223.5.5.5/dns-query dns.alidns.com",
 			"https://223.6.6.6/dns-query dns.alidns.com",
+			"https://1.12.12.12/dns-query doh.pub",
 		],
 		ads: 1,
-		cache_size: 16384,
+		cache_size: 4096,
 		rr_ttl_min: 300,
-		prefetch: 1,
+		prefetch: 0,
 		serve_expired: 1,
-		serve_expired_ttl: 259200,
-		speed_check: "tcp:443,tcp:80",
+		serve_expired_ttl: 86400,
+		speed_check: "none",
 		response_mode: "fastest-response",
 		forward_max: 400,
 		dnsmasq_cache: 0,
@@ -148,6 +149,7 @@ export function load() {
 	}
 	cfg.tunnel.fail_open = 0;
 	cfg.classify.remainder = "tunnel";
+	cfg.dns.speed_check = "none";
 	// Repeatable sections: the networks we recognise and the devices we know.
 	cfg.sites = [];
 	cfg.devices = [];

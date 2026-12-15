@@ -25,6 +25,7 @@ const BASE_TPROXY_PORT = 61236;
 const MAX_MACS = 4;
 const SCORE_THRESHOLD = 80;
 const MARGIN_THRESHOLD = 25;
+const OBS_RETENTION_SEC = 7 * 86400;
 const LAN_PROBE_BIN = core.SHARE + "/bin/lan_probe.lua";
 
 const GENERIC_NAMES = [
@@ -326,6 +327,29 @@ export function gather_telemetry(cfg) {
 	let lan_names = core.load_json(LAN_NAMES_FILE, {});
 	return { leases, dhcp_obs, radio, fdb, neigh, lan_names };
 };
+
+// Lightweight non-blocking telemetry (no ICMP ping subprocess) with a 15s DHCP
+// observation overlay so sub-80ms fast_admit and mid-reconcile fresh_pairs see
+// brand-new leases even before dnsmasq flushes /tmp/dhcp.leases.
+function gather_fast_telemetry(cfg) {
+	let leases = read_leases();
+	let dhcp_obs = read_dhcp_obs();
+	let radio = read_radios(cfg?.wifi?.ap ?? []);
+	let fdb = read_fdb(cfg?.main?.lan_dev ?? []);
+	let neigh = read_neigh(cfg?.main?.lan_dev ?? [ "br-lan" ]);
+	let now = time(), recent = [];
+	for (let mac, rec in dhcp_obs)
+		if ((rec.action == "add" || rec.action == "update") && is_ip4(rec.ip) && now - int(rec.ts ?? 0) <= 15)
+			push(recent, rec);
+	sort(recent, (a, b) => int(a.ts ?? 0) - int(b.ts ?? 0));
+	for (let rec in recent) {
+		for (let m, l in leases)
+			if (m != rec.mac && l.ip == rec.ip)
+				delete leases[m];
+		leases[rec.mac] = { ts: now + 3600, ip: rec.ip, host: clean_alias(rec.host ?? "") };
+	}
+	return { leases, dhcp_obs, radio, fdb, neigh, lan_names: {} };
+}
 
 function observe_mac(mac, tel) {
 	let l = tel.leases[mac], d = tel.dhcp_obs[mac], r = tel.radio[mac], f = tel.fdb[mac];
@@ -647,6 +671,28 @@ function refresh_missing_neighbours(store, tel, cfg) {
 	}
 }
 
+// Bound tmpfs DHCP observation & LAN hostname caches over months of uptime so
+// sub-80ms fast_admit() never scans ancient guest or rotated-MAC files.
+function prune_stale_obs(owners, tel, now) {
+	for (let mac, rec in tel.dhcp_obs ?? {}) {
+		if (owners[mac] || tel.leases[mac] || tel.radio[mac] || tel.neigh.by_mac[mac])
+			continue;
+		let ts = int(rec?.ts ?? 0);
+		if (ts > 0 && now >= ts && (now - ts) > OBS_RETENTION_SEC)
+			fs.unlink(sprintf("%s/%s.json", DHCP_OBS_DIR, mac_slug(mac)));
+	}
+	let ln_dirty = false;
+	for (let ip, ent in tel.lan_names ?? {}) {
+		let ts = int(ent?.ts ?? 0);
+		if (type(ent) != "object" || (ts > 0 && now >= ts && (now - ts) > OBS_RETENTION_SEC)) {
+			delete tel.lan_names[ip];
+			ln_dirty = true;
+		}
+	}
+	if (ln_dirty)
+		core.write_atomic(LAN_NAMES_FILE, sprintf("%.1J\n", tel.lan_names), 0o600);
+}
+
 // Evaluate cross-auth, Mode A quarantine, and verified (MAC, IP) pairs for reconcile.
 export function reconcile(ctx) {
 	return core.with_lock("identity", 5, () => {
@@ -768,6 +814,8 @@ export function reconcile(ctx) {
 	}
 
 	maybe_probe_lan_names(unlabelled, tel, now);
+	if (!core.is_dry())
+		prune_stale_obs(owners, tel, now);
 
 	if (dirty && !core.is_dry())
 		save_store(store);
@@ -826,6 +874,110 @@ export function record_dhcp(ev) {
 	}
 
 	return true;
+};
+
+// Lock-free pair refresh (caller holds "identity" lock when mutating live state).
+// Eliminates the mid-reconcile TOCTOU window between identity.reconcile() and kernel.apply().
+export function fresh_pairs(cfg, idp) {
+	let profiles = idp?.profiles;
+	if (type(profiles) != "array") {
+		let store = load_store();
+		if (!store)
+			return idp?.pairs ?? [];
+		profiles = store.profiles;
+	}
+	let tel = gather_fast_telemetry(cfg);
+	let pairs = compute_verified_pairs({ profiles }, tel);
+	if (!core.is_dry()) {
+		let rt = core.load_json(RT_FILE, null);
+		if (type(rt) == "object") {
+			rt.pairs = pairs;
+			core.save_json(RT_FILE, rt, 0o600);
+		}
+	}
+	return pairs;
+};
+
+// Sub-80ms Mode A reconnect fast-path for already-enrolled, non-blocked MACs.
+// Invoked directly from bin/dhcp.uc before async reconcile; never acquires "reconcile" lock.
+export function fast_admit(ev) {
+	let mac = lc(ev?.mac ?? ""), ip = ev?.ip ?? "", act = ev?.action ?? "";
+	if (core.is_dry() || !(act in [ "add", "update" ]) || !is_mac(mac) || !is_ip4(ip))
+		return false;
+	if (!fs.stat(PROFILES_FILE))
+		return false;
+	core.init_dirs();
+	let lock = core.lock("identity");
+	for (let i = 0; !lock && i < 10; i++) {
+		sleep(50);
+		lock = core.lock("identity");
+	}
+	if (!lock)
+		return false;
+	try {
+		let store = load_store();
+		let owner = store ? mac_owner_map(store)[mac] : null;
+		if (!owner || owner.policy == "block") {
+			lock.close();
+			return false;
+		}
+		let cfg = config.load();
+		let tel = gather_fast_telemetry(cfg);
+		for (let m, l in tel.leases)
+			if (m != mac && l.ip == ip)
+				delete tel.leases[m];
+		tel.leases[mac] = { ts: time() + 3600, ip, host: clean_alias(ev?.host ?? "") };
+		let pairs = compute_verified_pairs(store, tel);
+		let want_pair = mac + " . " + ip;
+		if (!(want_pair in pairs)) {
+			lock.close();
+			return false;
+		}
+		let elems = length(pairs) ? (" { " + join(", ", pairs) + " }\n") : "";
+		let guard_pairs = "flush set inet prism_guard verified_pairs\n" +
+			(length(pairs) ? ("add element inet prism_guard verified_pairs" + elems) : "");
+		let g_set = core.sh("nft list set inet prism_guard verified_pairs");
+		let p_set = core.sh("nft list set inet prism verified_pairs");
+		let has_guard = g_set.code == 0, has_prism = p_set.code == 0;
+		let guard_same = fs.readfile(core.RUN + "/guard-pairs.nft") == guard_pairs &&
+			(!has_guard || index(g_set.out, want_pair) >= 0) &&
+			(!has_prism || index(p_set.out, want_pair) >= 0);
+		if (!guard_same) {
+			let nft = "";
+			if (has_guard)
+				nft += guard_pairs;
+			if (has_prism) {
+				nft += "flush set inet prism verified_pairs\n";
+				if (length(pairs))
+					nft += "add element inet prism verified_pairs" + elems;
+			}
+			if (length(nft)) {
+				let stage = core.RUN + "/fast-pairs.nft";
+				if (!core.write_atomic(stage, nft, 0o600)) {
+					lock.close();
+					return false;
+				}
+				let r = core.sh("nft -f " + core.shq(stage));
+				fs.unlink(stage);
+				if (r.code != 0) {
+					lock.close();
+					return false;
+				}
+			}
+			core.write_atomic(core.RUN + "/guard-pairs.nft", guard_pairs, 0o600);
+		}
+		let rt = core.load_json(RT_FILE, null);
+		if (type(rt) == "object" && join(",", rt.pairs ?? []) != join(",", pairs)) {
+			rt.pairs = pairs;
+			core.save_json(RT_FILE, rt, 0o600);
+		}
+		lock.close();
+		return true;
+	}
+	catch (e) {
+		lock.close();
+		return false;
+	}
 };
 
 // --- operator claim / merge / forget / policy sync --------------------------
@@ -990,7 +1142,7 @@ export function view(cfg, base_devices, rate_map) {
 			let best_live = null, primary = by_mac[p.anchor_mac];
 			let best_ip = "", host = "", link = "wired", signal = 0, online = false;
 			let total_up = 0, total_down = 0, total_up_b = 0, total_down_b = 0;
-			let seen_ips = {};
+			let seen_ips = {}, rate_ips = {}, all_ips = [];
 
 			for (let m in macs) {
 				let d = by_mac[m];
@@ -998,8 +1150,12 @@ export function view(cfg, base_devices, rate_map) {
 				if (d.online) online = true;
 				if (!best_live || (d.online && !best_live.online) || (d.ip && !best_live.ip))
 					best_live = d;
-				if (d.ip && !seen_ips[d.ip] && rate_map?.[d.ip]) {
+				if (is_ip4(d.ip) && !seen_ips[d.ip]) {
 					seen_ips[d.ip] = true;
+					push(all_ips, d.ip);
+				}
+				if (d.ip && !rate_ips[d.ip] && rate_map?.[d.ip]) {
+					rate_ips[d.ip] = true;
 					let r = rate_map[d.ip];
 					total_up += r.up ?? 0;
 					total_down += r.down ?? 0;
@@ -1009,6 +1165,8 @@ export function view(cfg, base_devices, rate_map) {
 			}
 			let pick = best_live ?? primary;
 			best_ip = pick?.ip || p.fp?.last_ip || "";
+			if (is_ip4(best_ip))
+				all_ips = [ best_ip, ...filter(all_ips, (x) => x != best_ip) ];
 			host = pick?.host || (p.fp?.names?.[0] ?? "");
 			let media_hint = p.fp?.media?.[0] ?? "";
 			link = (pick?.online && length(pick?.link)) ? pick.link : (media_hint || pick?.link || "wired");
@@ -1023,6 +1181,7 @@ export function view(cfg, base_devices, rate_map) {
 				port: p.port,
 				relay: relays[p.uid] ?? "TW-HOME",
 				ip: best_ip,
+				ips: all_ips,
 				host,
 				name: p.alias || host || "",
 				named: !!length(p.alias),

@@ -2,8 +2,8 @@
  * PRISM 5.6 — Thick Rainbow-Bar Overlaid Smooth Phosphor SVG Oscilloscope
  * ============================================================================ */
 
-import { S, fmtRate, fmtRateCompact, fmtClock } from '../state.js?v=5.9.1';
-import { $, svgEl, setTxt } from '../dom.js?v=5.9.1';
+import { S, fmtRate, fmtRateCompact, fmtClock } from '../state.js?v=6.1.1';
+import { $, svgEl, setTxt } from '../dom.js?v=6.1.1';
 
 let lastSig = '';
 let chartLimit = 360;
@@ -19,29 +19,32 @@ export function getChartLimit() {
   return chartLimit;
 }
 
-function downsampleWindow(ts, down, up, focus, maxPts = 140) {
+function downsampleWindow(ts, down, up, focus, focusUp, maxPts = 140) {
   const n = ts.length;
-  if (n <= maxPts) return { ts, down, up, focus };
+  if (n <= maxPts) return { ts, down, up, focus, focusUp };
   const step = n / maxPts;
   const oTs = new Array(maxPts);
   const oDown = new Array(maxPts);
   const oUp = new Array(maxPts);
   const oFocus = focus ? new Array(maxPts) : null;
+  const oFocusUp = focusUp ? new Array(maxPts) : null;
   for (let i = 0; i < maxPts; i++) {
     const start = Math.floor(i * step);
     const end = Math.max(start + 1, Math.min(n, Math.floor((i + 1) * step)));
-    let maxD = 0, maxU = 0, maxF = 0;
+    let maxD = 0, maxU = 0, maxF = 0, maxFU = 0;
     for (let j = start; j < end; j++) {
       if ((down[j] || 0) > maxD) maxD = down[j] || 0;
       if ((up[j] || 0) > maxU) maxU = up[j] || 0;
       if (oFocus && (focus[j] || 0) > maxF) maxF = focus[j] || 0;
+      if (oFocusUp && (focusUp[j] || 0) > maxFU) maxFU = focusUp[j] || 0;
     }
     oTs[i] = ts[end - 1];
     oDown[i] = maxD;
     oUp[i] = maxU;
     if (oFocus) oFocus[i] = maxF;
+    if (oFocusUp) oFocusUp[i] = maxFU;
   }
-  return { ts: oTs, down: oDown, up: oUp, focus: oFocus };
+  return { ts: oTs, down: oDown, up: oUp, focus: oFocus, focusUp: oFocusUp };
 }
 
 function buildPolylinePath(series, n, toX, toY, minY, maxY) {
@@ -65,9 +68,11 @@ function ensureOscScaffold(svg, tip) {
     svgEl('stop', { offset: '0%', 'stop-color': '#ffffff', 'stop-opacity': '0.28' }),
     svgEl('stop', { offset: '100%', 'stop-color': '#ffffff', 'stop-opacity': '0.02' })
   );
+  const gradFocusStop0 = svgEl('stop', { offset: '0%', 'stop-color': '#ffffff', 'stop-opacity': '0.32' });
+  const gradFocusStop1 = svgEl('stop', { offset: '100%', 'stop-color': '#ffffff', 'stop-opacity': '0.03' });
   const gradFocus = svgEl('linearGradient', { id: 'scopeFocusG', x1: '0', y1: '0', x2: '0', y2: '1' },
-    svgEl('stop', { offset: '0%', 'stop-color': '#ffffff', 'stop-opacity': '0.32' }),
-    svgEl('stop', { offset: '100%', 'stop-color': '#ffffff', 'stop-opacity': '0.03' })
+    gradFocusStop0,
+    gradFocusStop1
   );
   defs.append(gradWhite, gradFocus);
   svg.appendChild(defs);
@@ -101,6 +106,7 @@ function ensureOscScaffold(svg, tip) {
   const upPath = svgEl('path', { d: '', fill: 'none', stroke: 'rgba(218, 236, 255, 0.62)', 'stroke-width': '1.25', 'stroke-linejoin': 'bevel' });
   const downPath = svgEl('path', { d: '', fill: 'none', stroke: 'rgba(255, 255, 255, 0.96)', 'stroke-width': '1.85', 'stroke-linejoin': 'bevel' });
   const focusAreaPath = svgEl('path', { d: '', fill: 'url(#scopeFocusG)' });
+  const focusUpPath = svgEl('path', { d: '', fill: 'none', stroke: '#ffffff', 'stroke-width': '1.3', 'stroke-dasharray': '4 3', 'stroke-opacity': '0.82', 'stroke-linejoin': 'bevel' });
   const focusPath = svgEl('path', { d: '', fill: 'none', stroke: '#ffffff', 'stroke-width': '2.0', 'stroke-linejoin': 'bevel' });
   const cursorLine = svgEl('line', {
     x1: -10, y1: 26, x2: -10, y2: 106,
@@ -108,7 +114,7 @@ function ensureOscScaffold(svg, tip) {
   });
   const hit = svgEl('rect', { x: 8, y: 0, width: 1156, height: 112, fill: 'transparent', style: 'cursor:crosshair' });
 
-  const state = { W: 1200, H: 112, padL: 8, padT: 26, plotW: 1156, baseY: 106, n: 0, bucketSec: 2, isPeak: false, ts: [], down: [], up: [], focus: null, hasFocus: false, focusMeta: null };
+  const state = { W: 1200, H: 112, padL: 8, padT: 26, plotW: 1156, baseY: 106, n: 0, bucketSec: 2, isPeak: false, ts: [], down: [], up: [], focus: null, focusUp: null, hasFocus: false, focusMeta: null };
   hit.addEventListener('mousemove', (e) => {
     const st = state;
     if (st.n < 2) return;
@@ -135,8 +141,10 @@ function ensureOscScaffold(svg, tip) {
         tip.style.boxShadow = '';
       }
       const fVal = st.hasFocus ? st.focus[idx] : null;
+      const fUpVal = (st.hasFocus && st.focusUp) ? (st.focusUp[idx] || 0) : null;
       const focusRow = (fm && fVal != null)
-        ? `<span class="tt-k" style="color:${fm.css}">${fm.dev}</span><span class="tt-v">${fmtRate(fVal).full}</span>`
+        ? `<span class="tt-k" style="color:${fm.css}">${fm.dev} ↓</span><span class="tt-v">${fmtRate(fVal).full}</span>` +
+          (fUpVal != null ? `<span class="tt-k" style="color:${fm.css}">${fm.dev} ↑</span><span class="tt-v">${fmtRate(fUpVal).full}</span>` : '')
         : '';
       tip.innerHTML = `
         <div class="tt-head"><span>${fmtClock(st.ts[idx])}</span><span class="c-muted">${st.bucketSec}s ${st.isPeak ? '峰值窗' : '採樣窗'}</span></div>
@@ -156,8 +164,8 @@ function ensureOscScaffold(svg, tip) {
   });
 
   svg._oscScaf = {
-    defs, guides, labels,
-    areaPath, upPath, downPath, focusAreaPath, focusPath, cursorLine, hit, state,
+    defs, guides, labels, gradFocusStop0, gradFocusStop1,
+    areaPath, upPath, downPath, focusAreaPath, focusUpPath, focusPath, cursorLine, hit, state,
     mountedFocus: null
   };
   return svg._oscScaf;
@@ -171,7 +179,7 @@ function mountOscLayers(svg, sc, hasFocus) {
   for (const g of sc.guides) svg.appendChild(g);
   for (const item of sc.labels) svg.appendChild(item.lbl);
   svg.append(sc.areaPath, sc.upPath, sc.downPath);
-  if (hasFocus) svg.append(sc.focusAreaPath, sc.focusPath);
+  if (hasFocus) svg.append(sc.focusAreaPath, sc.focusUpPath, sc.focusPath);
   svg.append(sc.cursorLine, sc.hit);
 }
 
@@ -204,13 +212,13 @@ export function renderOscilloscope(activeStrand = lastFocus) {
   const rawUp = (ser.up || []).slice(sliceStart);
 
   const focusDev = lastFocus?.dev || '';
-  const fRaw = focusDev && Array.isArray(ser.strands?.[focusDev]) ? ser.strands[focusDev] : null;
-  const fAligned = fRaw ? fRaw.slice(Math.max(0, fRaw.length - rawTs.length)) : null;
-  const focusFull = fAligned
-    ? (fAligned.length < rawTs.length
-      ? new Array(rawTs.length - fAligned.length).fill(0).concat(fAligned)
-      : fAligned)
-    : null;
+  const alignSeries = (arr) => {
+    if (!arr) return null;
+    const sl = arr.slice(Math.max(0, arr.length - rawTs.length));
+    return sl.length < rawTs.length ? new Array(rawTs.length - sl.length).fill(0).concat(sl) : sl;
+  };
+  const focusFull = focusDev && Array.isArray(ser.strands?.[focusDev]) ? alignSeries(ser.strands[focusDev]) : null;
+  const focusUpFull = focusDev && Array.isArray(ser.strands_up?.[focusDev]) ? alignSeries(ser.strands_up[focusDev]) : null;
 
   const winPeakBps = Math.max(0, ...rawDown, ...rawUp);
   if (S.status) {
@@ -223,15 +231,16 @@ export function renderOscilloscope(activeStrand = lastFocus) {
   const H = rect && rect.height > 40 ? Math.round(rect.height) : 112;
 
   const lastF = focusFull ? focusFull[focusFull.length - 1] : '';
-  const sig = `${W}x${H}:${rawTs.length}:${rawTs[rawTs.length - 1]}:${rawDown[rawDown.length - 1]}:${rawUp[rawUp.length - 1]}:${chartLimit}:${focusDev}:${lastF}`;
+  const lastFU = focusUpFull ? focusUpFull[focusUpFull.length - 1] : '';
+  const sig = `${W}x${H}:${rawTs.length}:${rawTs[rawTs.length - 1]}:${rawDown[rawDown.length - 1]}:${rawUp[rawUp.length - 1]}:${chartLimit}:${focusDev}:${lastF}:${lastFU}`;
   if (sig === lastSig) return;
   lastSig = sig;
 
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   const sc = ensureOscScaffold(svg, tip);
 
-  const ds = downsampleWindow(rawTs, rawDown, rawUp, focusFull, 140);
-  const ts = ds.ts, down = ds.down, up = ds.up, focus = ds.focus;
+  const ds = downsampleWindow(rawTs, rawDown, rawUp, focusFull, focusUpFull, 140);
+  const ts = ds.ts, down = ds.down, up = ds.up, focus = ds.focus, focusUp = ds.focusUp;
   const n = ts.length;
 
   const padL = 8, padR = 36, padT = 26, padB = 6;
@@ -282,15 +291,22 @@ export function renderOscilloscope(activeStrand = lastFocus) {
 
   const tipX = toX(n - 1);
   if (hasFocus) {
+    const fColor = lastFocus?.css || '#ffffff';
+    sc.gradFocusStop0.setAttribute('stop-color', fColor);
+    sc.gradFocusStop1.setAttribute('stop-color', fColor);
+    sc.focusPath.setAttribute('stroke', fColor);
+    sc.focusUpPath.setAttribute('stroke', fColor);
     const dFocus = buildPolylinePath(focus, n, toX, toY, padT, baseY);
     const dFocusArea = `${dFocus} L${tipX.toFixed(1)},${baseY.toFixed(1)} L${padL},${baseY.toFixed(1)} Z`;
     sc.focusAreaPath.setAttribute('d', dFocusArea);
     sc.focusPath.setAttribute('d', dFocus);
+    const dFocusUp = (focusUp && focusUp.length >= 2) ? buildPolylinePath(focusUp, n, toX, toY, padT, baseY) : '';
+    sc.focusUpPath.setAttribute('d', dFocusUp);
   }
 
   sc.hit.setAttribute('x', padL);
   sc.hit.setAttribute('width', plotW);
   sc.hit.setAttribute('height', H);
   const bucketSec = Math.max(1, Math.round((ser.interval || 2) * (rawTs.length / Math.max(1, n))));
-  Object.assign(sc.state, { W, H, padL, padT, plotW, baseY, n, bucketSec, isPeak: rawTs.length > n, ts, down, up, focus, hasFocus, focusMeta: lastFocus });
+  Object.assign(sc.state, { W, H, padL, padT, plotW, baseY, n, bucketSec, isPeak: rawTs.length > n, ts, down, up, focus, focusUp, hasFocus, focusMeta: lastFocus });
 }

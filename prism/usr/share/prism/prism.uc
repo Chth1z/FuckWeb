@@ -25,6 +25,8 @@ const STATE = core.RUN + "/state.json";
 const STATUS = core.RUN + "/status.json";
 const DOCTOR = core.RUN + "/doctor.json";
 const REQUEST = core.RUN + "/request.json";
+const CLOCK_ANCHOR = core.STATE_DIR + "/clock.anchor";
+const CLOCK_ANCHOR_GAP = 604800; // 7d (~52 writes/yr) keeps S00sysfixtime within 7d on RTC-less power loss
 const INIT = "/etc/init.d/prism";
 // Present from `teardown` until the next service start. A pass that was
 // already queued when the service stopped must not rebuild what stop removed.
@@ -166,6 +168,11 @@ function reconcile(ctx) {
 	core.save_json(DOCTOR, report);
 	core.save_json(STATUS, snapshot(ctx, report, color));
 	core.save_json(STATE, ctx.st, 0o600);
+	if (ctx.now > 1760000000 && fs.stat("/var/state/dnsmasqsec")) {
+		let ca = fs.stat(CLOCK_ANCHOR);
+		if (!ca || ctx.now - ca.mtime >= CLOCK_ANCHOR_GAP)
+			core.write_atomic(CLOCK_ANCHOR, ctx.now + "\n", 0o600);
+	}
 	return report;
 }
 

@@ -52,8 +52,12 @@ export function run(ctx) {
 	fail("nft_table", section_has(tbl_prism, "chain prerouting", "jump classify"));
 	fail("dns_hijack", section_has(tbl_prism, "chain dns_hijack", "redirect"));
 	fail("privacy_guard", section_has(tbl_guard, "chain forward", "blocked-fallback"));
-	fail("privacy_verified_pairs", section_has(tbl_guard, "chain forward", "@verified_pairs") &&
-		section_has(tbl_prism, "chain classify", "@verified_pairs"));
+	let pairs_armed = section_has(tbl_guard, "chain forward", "@verified_pairs") &&
+		section_has(tbl_prism, "chain classify", "@verified_pairs");
+	if (pairs_armed && !core.is_dry() && length(ctx.identity?.pairs ?? []) > 0)
+		pairs_armed = section_has(tbl_guard, "set verified_pairs", "elements = {") &&
+			nft_has("set inet prism verified_pairs", "elements = {");
+	fail("privacy_verified_pairs", pairs_armed, pairs_armed ? "" : "verified_pairs gate missing or empty in kernel");
 	fail("privacy_guard_persistent", fs.stat(core.is_dry() ? core.outpath("guard.nft") : path("guard.nft")) &&
 		fs.stat("/usr/share/nftables.d/ruleset-post/30-prism-guard.nft") &&
 		uci.get("firewall", "@defaults[0]", "auto_includes") != "0");
@@ -61,6 +65,32 @@ export function run(ctx) {
 	let no_offload = uci.get("firewall", "@defaults[0]", "flow_offloading") != "1" &&
 		uci.get("firewall", "@defaults[0]", "flow_offloading_hw") != "1";
 	fail("privacy_no_offload", no_offload, no_offload ? "" : "offload would bypass per-packet privacy checks");
+	let prov_spec = core.load_json(core.ETC + "/provision.json", {});
+	let no_fullcone = core.is_dry()
+		? (prov_spec?.uci?.firewall?.["@defaults[0]"]?.fullcone == "0")
+		: (uci.get("firewall", "@defaults[0]", "fullcone") != "1");
+	fail("privacy_no_fullcone", no_fullcone, no_fullcone ? "" : "fullcone NAT exposes inbound UDP across shared WAN L2");
+	let dis_svcs = prov_spec?.disable_services ?? [];
+	let rm_files = prov_spec?.remove_files ?? [];
+	let no_clsact = () => {
+		let qr = core.sh("tc -j qdisc show");
+		if (qr.code != 0 || !length(trim(qr.out)))
+			return true;
+		try {
+			return !length(filter(json(qr.out) ?? [], (q) => q.kind == "clsact"));
+		}
+		catch (e) {
+			return true;
+		}
+	};
+	let steering_clean = core.is_dry()
+		? (("packet_steering" in dis_svcs) && ("bridger" in dis_svcs) && ("/etc/hotplug.d/iface/50-arpbind" in rm_files))
+		: ((!fs.stat("/etc/init.d/packet_steering") || !core.ok("/etc/init.d/packet_steering enabled")) &&
+		   (!fs.stat("/etc/init.d/bridger") || !core.ok("/etc/init.d/bridger enabled")) &&
+		   !core.pidof("bridger") &&
+		   !fs.stat("/etc/hotplug.d/iface/50-arpbind") &&
+		   no_clsact());
+	fail("host_steering_clean", steering_clean, steering_clean ? "" : "packet_steering, bridger/clsact, or 50-arpbind conflicts with RPS/HTB/ARP");
 	fail("strands_healthy", n > 0, sprintf("%d of %d", n, length(ctx.strands)));
 	if (n > 1) {
 		fail("weave", section_has(tbl_prism, "chain weave", "ct state new"));
@@ -100,7 +130,10 @@ export function run(ctx) {
 
 	// --- DNS and DHCP
 	fail("smartdns", core.pidof("smartdns"));
-	fail("smartdns_loopback", index(fs.readfile(core.outpath("smartdns.conf")) ?? "", "bind 127.0.0.1:") == 0);
+	let sdns_conf = fs.readfile(core.outpath("smartdns.conf")) ?? "";
+	fail("smartdns_loopback", index(sdns_conf, "bind 127.0.0.1:") == 0);
+	let sdns_no_probe = index(sdns_conf, "speed-check-mode tcp:") < 0 && index(sdns_conf, "speed-check-mode ping") < 0;
+	fail("smartdns_no_probe", sdns_no_probe, sdns_no_probe ? "" : "SmartDNS active speed-check leaks direct probes");
 	let dns_ok = ctx.dns_responsive ?? dns_responsive(cfg.dns.port);
 	fail("smartdns_responsive", dns_ok, dns_ok ? "" : "SmartDNS query timeout");
 	fail("dnsmasq", core.pidof("dnsmasq"));
@@ -151,6 +184,13 @@ export function run(ctx) {
 		if (length(sta) && uci.get("wireless", sta))
 			fail("sta_with_copper", !(copper && (uci.get("wireless", sta, "disabled") ?? "0") == "0"));
 		caution("wifi_setup", index(core.sh("ubus call network.wireless status").out, '"retry_setup_failed": true') < 0);
+		let want_aql_th = int(prov_spec?.aql_threshold ?? 0);
+		if (want_aql_th > 0) {
+			let aql_files = fs.glob("/sys/kernel/debug/ieee80211/phy*/aql_threshold");
+			let aql_ok = core.is_dry() || !length(aql_files) ||
+				!length(filter(aql_files, (f) => int(core.read(f) ?? "0") != want_aql_th));
+			caution("wifi_aql_threshold", aql_ok, aql_ok ? "" : sprintf("aql_threshold != %d us", want_aql_th));
+		}
 	}
 
 	// --- exposure and secrets

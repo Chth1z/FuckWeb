@@ -394,8 +394,11 @@ html.prism-cold .main-stage {
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
+  padding-right: 12px;
   padding-bottom: 1px;
   border-bottom: 1px solid var(--rule-hairline);
+  -webkit-mask-image: linear-gradient(to right, #000 92%, transparent);
+  mask-image: linear-gradient(to right, #000 92%, transparent);
 }
 .log-summary-bar::-webkit-scrollbar { display: none; }
 
@@ -951,6 +954,22 @@ html.prism-cold .main-stage {
   font-weight: 600;
 }
 
+.bp-relay-select {
+  min-width: 0;
+  flex: 1 1 auto;
+  height: 22px;
+  line-height: 1.2;
+  padding: 2px 6px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--c-bright);
+  background: var(--tray-bg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
 .bp-node-foot {
   display: flex;
   align-items: center;
@@ -1090,6 +1109,18 @@ html.prism-cold .main-stage {
   gap: 6px;
   white-space: nowrap;
   min-width: 0;
+}
+
+.relay-mini-row.clickable {
+  cursor: pointer;
+  padding: 1px 4px;
+  margin: 0 -4px;
+  transition: background-color 0.14s ease;
+}
+
+.relay-mini-row.clickable:hover,
+.relay-mini-row.active {
+  background: rgba(var(--c-mint-rgb), 0.14);
 }
 
 .relay-mini-row .name {
@@ -1684,6 +1715,44 @@ html.prism-cold .main-stage {
   background: var(--tray-bg);
 }
 
+.dev-forget-btn {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  color: rgba(255, 255, 255, 0.38);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  padding: 0 4px;
+  cursor: pointer;
+  line-height: 1.25;
+  flex-shrink: 0;
+  text-shadow: var(--ink-shadow-sm);
+}
+.dev-forget-btn:hover,
+.dev-forget-btn.armed {
+  color: var(--c-crimson);
+  background: rgba(230, 108, 120, 0.16);
+  border-color: rgba(230, 108, 120, 0.36);
+}
+
+.dev-relay-sel {
+  max-width: 118px;
+  height: 22px;
+  line-height: 1.2;
+  padding: 1px 4px;
+  font-size: var(--fs-xs);
+  color: rgba(255, 255, 255, 0.84);
+  background: var(--tray-bg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.dev-relay-sel.dim {
+  opacity: 0.46;
+}
+
 .dev-nav-sub {
   display: flex;
   justify-content: space-between;
@@ -1751,7 +1820,7 @@ html.prism-cold .main-stage {
 .dev-filter    { flex: 1; min-width: 80px; }
 .dev-nav-all   { gap: 3px; flex-shrink: 0; }
 .clients-conn-box { flex: 1; height: 100%; display: flex; flex-direction: column; min-height: 0; }
-.conn-filter   { width: 152px; }
+.conn-filter   { width: 176px; }
 .conn-empty    { padding: 28px; text-align: center; }
 
 .conn-scroll-wrap {

@@ -2,9 +2,9 @@
  * PRISM — View 02: Kernel Routing Architecture, Proportional Classify & Ribbons
  * ============================================================================ */
 
-import { S, UI_VERSION, LOCKED_SPECS, EDITABLE_SPECS, SPECTRUM_STOPS, spectralColor, mixWhiteRgb, desatObsidianRgb, fmtRate, fmtRateCompact, fmtBytes, fmtPkts, fmtClock, fmtDuration } from '../state.js?v=5.9.1';
-import { $, $$, el, toast, renderSegMeter, renderStrandSpectrumBar, renderSessionLog, eventTagColor, setTxt, setCls, setTitle, setVar } from '../dom.js?v=5.9.1';
-import { write, call, callBatch } from '../api.js?v=5.9.1';
+import { S, UI_VERSION, LOCKED_SPECS, EDITABLE_SPECS, SPECTRUM_STOPS, spectralColor, mixWhiteRgb, desatObsidianRgb, fmtRate, fmtRateCompact, fmtBytes, fmtPkts, fmtClock, fmtDuration } from '../state.js?v=6.1.1';
+import { $, $$, el, toast, renderSegMeter, renderStrandSpectrumBar, renderSessionLog, eventTagColor, setTxt, setCls, setTitle, setVar } from '../dom.js?v=6.1.1';
+import { write, call, callBatch, openLoginModal } from '../api.js?v=6.1.1';
 
 let drawerOpen = false;
 let rafId = null;
@@ -1335,7 +1335,7 @@ export function renderBlueprint() {
   }
 
   const ctCount = st.sys?.conntrack?.count ?? 0;
-  const ctMax = Math.max(1, st.sys?.conntrack?.max ?? 65536);
+  const ctMax = Math.max(1, st.sys?.conntrack?.max ?? 32768);
   setTxt('#adv-ct', `${ctCount.toLocaleString()}/${(ctMax / 1024).toFixed(0)}k`);
   setTxt('#adv-strands', `${st.healthy_count ?? 0}/${st.strand_count ?? 21} (${st.role === 'primary' ? '主' : (st.role || '主')})`);
 
@@ -1355,7 +1355,7 @@ export function renderBlueprint() {
       { label: 'dns/6053',   test: c => c.id.includes('dns') || c.id.includes('dhcp') },
       { label: 'tproxy/cage',test: c => c.id.startsWith('tunnel_') },
       { label: 'weave/21ch', test: c => c.id === 'weave' || c.id === 'pattern' || c.id.startsWith('strands_') || c.id === 'domestic4_loaded' },
-      { label: 'mptcp/htb',  test: c => c.id.startsWith('mptcp_') || c.id === 'uplink_carrier' || c.id === 'shaper' },
+      { label: 'mptcp/htb',  test: c => c.id.startsWith('mptcp_') || c.id === 'uplink_carrier' || c.id === 'shaper' || c.id === 'host_steering_clean' },
       { label: 'wifi/ap',    test: c => c.id === 'hostapd' || c.id.startsWith('wifi_') || c.id.startsWith('ap:') || c.id.startsWith('ap_ssid:') || c.id === 'sta_with_copper' },
     ];
     const invSig = checks.length ? checks.map(c => `${c.id}:${c.ok ? 1 : 0}`).join(';') : '__empty__';
@@ -1442,7 +1442,7 @@ export function renderBlueprint() {
     if (!preEl._init) {
       preEl._init = true;
       preEl.innerHTML = '';
-      preEl._leftSpan = el('span', {}, 'IPv6 drop · DoT:853 drop');
+      preEl._leftSpan = el('span', {}, 'IPv6 drop · DoT:853 reject');
       preEl._rightSpan = el('span', { class: 'c-spectrum' }, 'fail-closed');
       preEl.appendChild(preEl._leftSpan);
       preEl.appendChild(preEl._rightSpan);
@@ -1502,13 +1502,13 @@ export function renderBlueprint() {
     setTitle('#bp-vip-up', vipS ? `VIP實流 ↑${fmtBytes(liveFlow.vipUpBytes)} · ${vipS.dev}總上行 ↑${fmtBytes(vipS.up_bytes || 0)}` : '');
   }
   if ($('#bp-vip-ports')) {
-    const ports = S.rules?.ports || [];
-    const portsFull = ports.length ? ports.join(',') : '123,3478,5349';
-    setTxt('#bp-vip-ports', ports.length > 3 ? `${ports.slice(0, 2).join(',')}+${ports.length - 2}埠` : portsFull);
-    setTitle('#bp-vip-ports', portsFull);
+    const gameCnt = (S.devices?.devices || []).filter(d => d.policy === 'game').length;
+    const ruleTxt = gameCnt > 0 ? `${gameCnt}台光道·≤400B` : '≤400B · DSCP/:22';
+    setTxt('#bp-vip-ports', ruleTxt);
+    setTitle('#bp-vip-ports', '@dev_game 設備 · UDP ≤400B (12/m 限速防洪) · DSCP EF/CS4-7 · TCP :22');
   }
   if ($('#bp-vip-quota')) {
-    setTxt('#bp-vip-quota', vipS ? `${fmtRateCompact(vipS.peak || 0)}峰·${vipS.slots ?? 0}槽` : '<50MB 優先');
+    setTxt('#bp-vip-quota', vipS ? `${fmtRateCompact(vipS.peak || 0)}峰·${vipS.slots ?? 0}槽` : '大包≥8MB 降階');
   }
   if ($('#bp-vip-dot')) {
     setCls('#bp-vip-dot', `run-dot ${vipS && vipS.healthy ? (liveFlow.vipBps > 32 ? 'red' : 'off') : 'off'}`);
@@ -1529,7 +1529,60 @@ export function renderBlueprint() {
   setTitle('#bp-tun-rate', `Mihomo 雙向 ↓ ${fmtRate(liveFlow.tunDownBps).full} · ↑ ${fmtRate(liveFlow.tunUpBps).full}`);
   renderSegMeter($('#bp-tun-meter'), tunShareBar, 10, mihomoOk ? 'mint' : 'amber');
   setTxt('#bp-tun-pct-num', `${tunSharePct}%`);
-  setTxt('#bp-tun-desc', tun?.tw_home || tun?.selected || 'TW-HOME');
+  const relaysAll = Array.isArray(tun?.relays) ? tun.relays.filter(r => r && r.name) : [];
+  const twChoicesRaw = Array.isArray(tun?.tw_home_choices) && tun.tw_home_choices.length ? tun.tw_home_choices : null;
+  const twChoiceSet = twChoicesRaw ? new Set(twChoicesRaw) : null;
+  const relayByName = new Map(relaysAll.map(r => [r.name, r]));
+  const twRelays = twChoicesRaw
+    ? twChoicesRaw.filter(Boolean).map(name => relayByName.get(name) || { name, delay: 0, type: '' })
+    : relaysAll;
+  const twSelect = $('#bp-tun-select');
+  const twDesc = $('#bp-tun-desc');
+  const switchTwHome = (relayName) => {
+    if (!relayName || (twChoiceSet && !twChoiceSet.has(relayName))) return;
+    const curTw = S.tunnel?.tw_home || '';
+    if (relayName === curTw) return;
+    const apply = () => {
+      if (S.tunnel) S.tunnel.tw_home = relayName;
+      renderBlueprint();
+      write('select', { name: relayName, group: 'TW-HOME' }, `TW-HOME 主中繼已切換至 ${relayName}`);
+    };
+    if (!S.session) {
+      if (twSelect && curTw) twSelect.value = curTw;
+      openLoginModal(apply);
+      return;
+    }
+    apply();
+  };
+  if (twSelect && twRelays.length > 0) {
+    if (!twSelect._bound) {
+      twSelect._bound = true;
+      twSelect.addEventListener('change', () => switchTwHome(twSelect.value));
+    }
+    if (twDesc) twDesc.style.display = 'none';
+    twSelect.style.display = '';
+    const curTw = (tun?.tw_home && (!twChoiceSet || twChoiceSet.has(tun.tw_home)))
+      ? tun.tw_home
+      : (twRelays[0]?.name || '');
+    const optSig = twRelays.map(r => `${r.name}:${r.delay || 0}`).join('|');
+    if (twSelect.dataset.sig !== optSig && document.activeElement !== twSelect) {
+      twSelect.dataset.sig = optSig;
+      twSelect.innerHTML = '';
+      for (const r of twRelays) {
+        const lbl = (r.delay || 0) > 0 ? `${r.name} (${r.delay}ms)` : r.name;
+        twSelect.appendChild(el('option', { value: r.name, selected: r.name === curTw }, lbl));
+      }
+    }
+    if (document.activeElement !== twSelect && curTw && twSelect.value !== curTw) {
+      twSelect.value = curTw;
+    }
+  } else {
+    if (twSelect) twSelect.style.display = 'none';
+    if (twDesc) {
+      twDesc.style.display = '';
+      setTxt(twDesc, tun?.tw_home || tun?.selected || 'TW-HOME');
+    }
+  }
   setTxt('#bp-tun-bytes', fmtBytes(liveFlow.tunBytes));
   setTitle('#bp-tun-bytes', `Mihomo 累計 ↓ ${fmtBytes(liveFlow.tunDownBytes)} · ↑ ${fmtBytes(liveFlow.tunUpBytes)} · 活躍 ${liveFlow.tunConns} 條`);
   setTxt('#bp-tun-pkts', `${fmtPkts(liveFlow.tunPkts)} pkts`);
@@ -1592,20 +1645,40 @@ export function renderBlueprint() {
       for (const r of relays.slice(0, 3)) if (r && r.name) picked.push(r);
     }
     const activeSig = Array.from(activeSet).sort().join(',');
+    const twSig = twChoicesRaw ? twChoicesRaw.join(',') : '*';
     const relaySig = picked.length
-      ? `${activeSig}|` + picked.map(r => `${r.name}:${r.delay || 0}:${r.type || ''}`).join(';')
+      ? `${activeSig}|${tun?.tw_home || ''}|${twSig}|` + picked.map(r => `${r.name}:${r.delay || 0}:${r.type || ''}`).join(';')
       : `empty:${mihomoOk ? 1 : 0}`;
     if (relayListEl.dataset.sig !== relaySig) {
       relayListEl.dataset.sig = relaySig;
       const rFrag = document.createDocumentFragment();
       if (picked.length) {
+        const curTw = tun?.tw_home || '';
         for (const r of picked) {
+          const isTw = r.name === curTw;
+          const canPickTw = !twChoiceSet || twChoiceSet.has(r.name);
           const isAct = activeSet.has(r.name);
           const d = r.delay || 0;
           const latCls = d > 0 ? (d <= 220 ? 'c-mint' : (d <= 500 ? 'c-amber' : 'c-crimson')) : 'c-muted';
-          rFrag.appendChild(el('div', { class: 'relay-mini-row' },
+          const rowProps = canPickTw ? {
+            class: `relay-mini-row clickable${isTw ? ' active' : ''}`,
+            role: 'button',
+            tabindex: '0',
+            title: isTw ? `TW-HOME 當前主出口：${r.name}` : `點擊將 TW-HOME 主出口切換為 ${r.name}`,
+            onClick: () => switchTwHome(r.name),
+            onKeydown: (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                switchTwHome(r.name);
+              }
+            }
+          } : {
+            class: 'relay-mini-row',
+            title: `${r.name}（終端分流節點）`
+          };
+          rFrag.appendChild(el('div', rowProps,
             el('span', { class: `${isAct ? 'c-mint' : 'c-sec'} text-clip` },
-              isAct ? `▸ ${r.name}` : r.name
+              isTw ? `★ ${r.name}` : (isAct ? `▸ ${r.name}` : r.name)
             ),
             el('span', { class: `${latCls} shrink-0 t-strong t-num` },
               d > 0 ? `${d}ms` : (r.type || '—')
@@ -1938,7 +2011,7 @@ function renderDiagnosticsPanel() {
       h.temp_c != null && h.temp_c >= 75 ? 'c-crimson' : (h.temp_c != null && h.temp_c >= 65 ? 'c-amber' : 'c-mint')),
     kpi('系統負載 1/5/15m', `${h.load1 ?? 0} / ${h.load5 ?? 0} / ${h.load15 ?? 0}`, (h.load1 ?? 0) > 2 ? 'c-amber' : 'c-bright'),
     kpi('可用內存', memT > 0 ? `${memA} / ${memT} MB` : `${memA} MB`, memA > 0 && memA < 48 ? 'c-crimson' : 'c-bright'),
-    kpi('Conntrack', `${(ct.count ?? 0).toLocaleString()} (${ctPct}%)`, Number(ctPct) >= 80 ? 'c-crimson' : 'c-bright', `${ct.count ?? 0} / ${ct.max ?? 65536}`),
+    kpi('Conntrack', `${(ct.count ?? 0).toLocaleString()} (${ctPct}%)`, Number(ctPct) >= 80 ? 'c-crimson' : 'c-bright', `${ct.count ?? 0} / ${ct.max ?? 32768}`),
     kpi('WAN 物理層', wan ? `${wan.dev} ${wan.carrier ? wan.speed + 'M' : 'DOWN'} · ${wan.carrier_changes}f` : '—',
       wan && (!wan.carrier || wan.rx_errors + wan.tx_errors > 0) ? 'c-amber' : 'c-mint',
       wan ? `err rx/tx=${wan.rx_errors}/${wan.tx_errors} · drop rx/tx=${wan.rx_dropped}/${wan.tx_dropped} · carrier_changes=${wan.carrier_changes}` : ''),

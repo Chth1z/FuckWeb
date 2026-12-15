@@ -142,12 +142,14 @@ function probe(set, cfg) {
 	let res = {};
 	if (!length(set))
 		return res;
-	let cmds = [];
+	let cmds = [ "HAVE_USLEEP=0; command -v usleep >/dev/null 2>&1 && HAVE_USLEEP=1" ];
 	const WAVE_SIZE = 11;
 	for (let i = 0; i < length(set); i++) {
 		let s = set[i];
+		if (i % WAVE_SIZE > 0)
+			push(cmds, 'if [ "$HAVE_USLEEP" = 1 ]; then usleep 20000; fi');
 		push(cmds, sprintf(
-			"curl -4 --noproxy '*' --interface %s -m %d --connect-timeout 3 -s -o /dev/null -w '%s %%{http_code} %%{time_starttransfer} %%{time_namelookup}\\n' %s &",
+			"curl -4 --noproxy '*' --interface %s -m %d --connect-timeout 2 -s -o /dev/null -w '%s %%{http_code} %%{time_starttransfer} %%{time_namelookup}\\n' %s &",
 			core.shq(s.dev), cfg.probe_timeout, s.dev, core.shq(cfg.probe_url)));
 		if ((i + 1) % WAVE_SIZE == 0 || i + 1 == length(set))
 			push(cmds, "wait");

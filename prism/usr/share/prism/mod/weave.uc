@@ -11,12 +11,15 @@
 //   @anchor   "where does this pair always go?"
 //             slot -> strand, rendezvous hash of (client, server).
 
+import * as fs from "fs";
 import { md5 } from "digest";
 import * as core from "../lib/core.uc";
 
 const NFT = "inet prism";
 const PATTERN = core.RUN + "/pattern.json";
 const VIP_FILE = core.RUN + "/vip.json";
+const VIP_AT_FILE = core.RUN + "/vip.at";
+export const VIP_DWELL_SEC = 180;
 const SLOTS_PER_STRAND = 6;
 const MAX_SLOTS = 252;
 const FLOOR = 0.05;                     // a saturated strand keeps 5% of a share
@@ -91,8 +94,34 @@ export function update_buckets(load, dt, cir) {
 
 // --- @vip_lane: dedicated low-latency gaming & realtime strand --------------
 
+export function monotonic_now() {
+	return clock(true)[0];
+};
+
 export function current_vip() {
 	return core.load_json(VIP_FILE, []);
+};
+
+export function vip_changed_at() {
+	return int(core.read(VIP_AT_FILE) ?? "0");
+};
+
+export function vip_dwell_active(now, changed_at) {
+	let ts = changed_at != null ? changed_at : vip_changed_at();
+	let t = now ?? monotonic_now();
+	return ts > 0 && t >= ts && (t - ts) < VIP_DWELL_SEC;
+};
+
+export function vip_is_severe(dev, load, cir) {
+	let c = (cir && cir > 0) ? cir : CIR_BYTES_S;
+	let l = load?.[dev];
+	if (!l)
+		return false;
+	let cur_now = max(l.down?.now ?? 0, (l.up?.now ?? 0) * 1.2);
+	let cur_ewma = max(l.down?.rate ?? 0, (l.up?.rate ?? 0) * 1.2);
+	let cur_tok = l.bucket?.tokens;
+	return (cur_ewma >= c * 0.85 && cur_now >= c * 0.75) ||
+		cur_now >= c * 1.10 || (cur_tok != null && cur_tok <= BURST_MAX * 0.15);
 };
 
 // Baseline HTTP probe failure rate across active strands. If every strand reads
@@ -134,14 +163,20 @@ export function select_vip(healthy, load, mptcp_ids, previous, opts) {
 	let free = filter(candidates, (s) => !mptcp_ids?.[s.id] && (!prefer_vwan || s.id != 1));
 	if (length(free))
 		candidates = free;
+	let scores = {};
 	for (let s in candidates) {
 		let ttfb = (s.ttfb && s.ttfb >= 0.008) ? s.ttfb : 0.25;
-		let rate = max(load?.[s.dev]?.down?.now ?? 0, load?.[s.dev]?.down?.rate ?? 0, (load?.[s.dev]?.up?.now ?? 0) * 1.2);
+		let l = load?.[s.dev];
+		let rate = max(l?.down?.now ?? 0, l?.down?.rate ?? 0, (l?.up?.now ?? 0) * 1.2);
+		let peak = max(l?.down?.peak ?? 0, (l?.up?.peak ?? 0) * 1.2);
 		if (rate < IDLE_THRESH && ttfb < min_ttfb)
 			min_ttfb = ttfb;
 		let loss_pen = rel_loss(lb, s) * 2500.0; // +25 ms score per 1% relative loss
 		let wan_pen = (prefer_vwan && s.id == 1) ? 15.0 : 0.0;
-		let score = ttfb * 1000.0 + loss_pen + (rate / 4096.0) + wan_pen;
+		let tok_pen = l?.bucket?.tokens != null ? (max(0, BURST_MAX - l.bucket.tokens) / (1.0 * BURST_MAX)) * 60.0 : 0.0;
+		let peak_pen = peak / 16384.0;          // mildly prefer strands without recent bulk flows
+		let score = ttfb * 1000.0 + loss_pen + (rate / 4096.0) + peak_pen + tok_pen + wan_pen;
+		scores["" + s.id] = score;
 		if (score < best_score) {
 			best_score = score;
 			best = s;
@@ -153,6 +188,7 @@ export function select_vip(healthy, load, mptcp_ids, previous, opts) {
 	let cir = (opts?.cir && opts.cir > 0) ? opts.cir : CIR_BYTES_S;
 	let agg = !!opts?.aggregate;
 	let dwell = !!opts?.dwell_active;
+	let keep_valid = !!opts?.preserve_valid;
 	let prev_raw = previous?.[0] ?? 0;
 	let prev_id = prev_raw & 0xff;
 	if (prev_id > 0) {
@@ -164,12 +200,13 @@ export function select_vip(healthy, load, mptcp_ids, previous, opts) {
 			let cur_tok = load?.[cur.dev]?.bucket?.tokens;
 			let limit = agg ? max(min_ttfb + 0.800, min_ttfb * 5.0) : max(min_ttfb + 0.300, min_ttfb * 3.0);
 			let loss_ok = rel_loss(lb, cur) <= max(0.05, lb.floor * 0.5 + 0.04);
-			let severe_load = (cur_ewma >= cir * 0.85 && cur_now >= cir * 0.75) ||
-				cur_now >= cir * 1.10 || (cur_tok != null && cur_tok <= BURST_MAX * 0.15);
+			let severe_load = vip_is_severe(cur.dev, load, cir) && (opts?.severe_ok ?? true);
 			let load_ok = !(cur_ewma >= cir * 0.60 && cur_now >= cir * 0.50) &&
 				cur_now < cir * 0.85 && (cur_tok == null || cur_tok > BURST_MAX * 0.25);
 			let role_ok = !prefer_vwan || cur.id != 1 || best.id == 1;
-			if (loss_ok && role_ok && ((dwell && !severe_load) || (ttfb <= limit && load_ok)))
+			let cur_score = scores["" + cur.id] ?? best_score;
+			let margin_ok = (cur_score - best_score) < 35.0;
+			if (loss_ok && role_ok && ((keep_valid && ttfb <= limit) || (dwell && !severe_load) || (ttfb <= limit && (load_ok || margin_ok))))
 				return [ cur.id | MARK_VIP, cur.id | MARK_VIP ];
 		}
 	}
@@ -225,11 +262,33 @@ function apportion(shares, nslots) {
 const POLICIES = {
 	harvest: function(strands, load, nslots, cfg) {
 		let cir = cfg.strand_kbit > 0 ? cfg.strand_kbit * 125 : CIR_BYTES_S;
+		let lb = loss_baseline(strands);
+		let min_ttfb = 10.0;
+		for (let s in strands) {
+			if (s.ttfb && s.ttfb >= 0.008 && s.ttfb < min_ttfb)
+				min_ttfb = s.ttfb;
+		}
+		let have_ttfb = min_ttfb < 10.0;
 		return apportion(map(strands, (s) => {
-			let l = load[s.dev], used = max(l?.down?.rate ?? 0, l?.up?.rate ?? 0);
-			let spare = max(0, 1.0 - used / (1.0 * cir));
-			let credit = (l?.bucket?.tokens ?? BURST_MAX) / (1.0 * BURST_MAX);
-			return max(FLOOR, spare * (1.0 + credit)) * loss_quality(s.loss ?? 0);
+			let l = load[s.dev];
+			let rate = max(l?.down?.rate ?? 0, l?.up?.rate ?? 0);
+			let now_r = max(l?.down?.now ?? 0, l?.up?.now ?? 0);
+			let tokens = l?.bucket?.tokens ?? BURST_MAX;
+			// Completely shield actively policed strands whose burst bucket is depleted.
+			if (l && tokens <= BURST_MAX * 0.12 && max(rate, now_r) >= cir * 0.85)
+				return 0;
+			let eff_used = max(rate, now_r * 0.75);
+			let spare = max(0, 1.0 - eff_used / (1.0 * cir));
+			let credit = tokens / (1.0 * BURST_MAX);
+			// Latency-aware slow-path avoidance (hikyaku-inspired): uniform across
+			// healthy low-RTT daytime strands, gently steers new flows away from
+			// evening-congested outlier strands without collapsing burst diversity.
+			let ttfb_q = 1.0;
+			if (have_ttfb && s.ttfb && s.ttfb >= 0.008) {
+				let excess = max(0.0, s.ttfb - min_ttfb * 1.5);
+				ttfb_q = max(0.35, 1.0 / (1.0 + excess / max(0.080, min_ttfb * 2.0)));
+			}
+			return max(FLOOR, spare * (1.0 + credit)) * loss_quality(rel_loss(lb, s)) * ttfb_q;
 		}), nslots);
 	},
 
@@ -325,8 +384,17 @@ export function script(name, slots) {
 
 export function remember(pattern, vip) {
 	core.save_json(PATTERN, pattern);
-	if (vip != null)
-		core.save_json(VIP_FILE, vip);
+	if (vip == null)
+		return;
+	let prev_id = (current_vip()[0] ?? 0) & 0xff;
+	let next_id = (vip[0] ?? 0) & 0xff;
+	let now_m = monotonic_now();
+	let prev_at = vip_changed_at();
+	if (next_id <= 0)
+		fs.unlink(VIP_AT_FILE);
+	else if (next_id != prev_id || !prev_at || prev_at > now_m)
+		core.write_atomic(VIP_AT_FILE, "" + now_m);
+	core.save_json(VIP_FILE, vip);
 };
 
 // One atomic transaction; flows in flight keep the strand they already have.
@@ -350,7 +418,12 @@ export function plan(ctx) {
 	}
 	let have = current(), have_vip = current_vip();
 	let cir = ctx.cfg.weave.strand_kbit > 0 ? ctx.cfg.weave.strand_kbit * 125 : CIR_BYTES_S;
-	let vip = select_vip(healthy, ctx.load ?? {}, ctx.mptcp_ids, have_vip, { cir, aggregate: !!ctx.site?.aggregate });
+	let vip = select_vip(healthy, ctx.load ?? {}, ctx.mptcp_ids, have_vip, {
+		cir,
+		aggregate: !!ctx.site?.aggregate,
+		dwell_active: vip_dwell_active(),
+		preserve_valid: true,
+	});
 	let pool = harvest_pool(healthy, vip);
 	let n = nslots(ctx.cfg.weave, healthy);
 	let pool_ids = {};

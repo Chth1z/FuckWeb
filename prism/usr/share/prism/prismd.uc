@@ -25,19 +25,21 @@ const PRISM = "/usr/sbin/prism";
 const STATUS = core.RUN + "/status.json";
 const QOS_BANDS = [ "1:10", "1:20", "1:30" ];
 const DEBOUNCE_MS = 1000;
-const VIP_DWELL_SEC = 90;
 const HISTORY = 720;                    // samples kept (2s cadence -> 24 min window)
 const METRICS_CAP = 1440;               // 1-minute rollup ring buffer (24h window)
 const METRICS_CADENCE = 60;             // seconds per rollup sample
 const SERIES_CADENCE = 1.9;
 const PEAK_DECAY_PER_SEC = 0.999;       // ~0.998 per 2s
 const SETTLE = 2;                       // slot changes needed to trigger an update
+const VIP_SEVERE_TICKS = 3;             // consecutive 1s severe ticks required to bypass VIP dwell
 const TELEMETRY_INTERVAL = 4;           // seconds between dashboard/accounting snapshots
 
 let cfg = config.load();
 let snapshot = core.load_json(STATUS, null);
 let pattern = weave.current();
 let vip_lane = weave.current_vip();
+let vip_at_mono = weave.vip_changed_at();
+let vip_severe_ticks = 0;
 let history = series.create(HISTORY);
 let load = {};                          // dev -> { down, up, bucket }
 let slow_at = 0, tunnel_flows = [], classify_rules = [];
@@ -52,10 +54,10 @@ let acct = {
 	mihomo: { reachable: false, down_bytes: 0, up_bytes: 0, down_bps: 0, up_bps: 0, conns: 0, ts: 0 },
 };
 let controller_busy = {}, proxies = null, selection_epoch = 0;
-let sampled = 0, series_at = 0, pattern_at = 0, vip_at = 0, last_rate = 0, last_down = 0;
+let sampled = 0, series_at = 0, pattern_at = 0, last_rate = 0, last_down = 0;
 let running = false, again = false, first = true, tunnel_ready_for_sync = false;
 let demo_active = false, demo_step = 0, demo_timer = null;
-let reconcile_timer, sample_timer;
+let reconcile_timer, sample_timer, kick_timer = null;
 let kick_pending = false, kick, reconcile;
 let cpu_prev = null;
 let host_sys = null;
@@ -115,10 +117,18 @@ function relay(now) {
 	for (let e in snapshot?.mptcp?.endpoints ?? [])
 		mptcp_ids[e.id] = true;
 	let cir = cfg.weave.strand_kbit > 0 ? cfg.weave.strand_kbit * 125 : weave.CIR_BYTES_S;
+	let cur_vip_id = (vip_lane[0] ?? 0) & 0xff;
+	let cur_vip = cur_vip_id > 0 ? filter(strands, (s) => s.id == cur_vip_id)[0] : null;
+	if (cur_vip && weave.vip_is_severe(cur_vip.dev, load, cir))
+		vip_severe_ticks++;
+	else
+		vip_severe_ticks = 0;
+	let now_m = int(now);
 	let next_vip = weave.select_vip(strands, load, mptcp_ids, vip_lane, {
 		cir,
 		aggregate: !!snapshot?.site?.aggregate,
-		dwell_active: vip_at > 0 && (now - vip_at) < VIP_DWELL_SEC,
+		dwell_active: weave.vip_dwell_active(now_m, vip_at_mono),
+		severe_ok: vip_severe_ticks >= VIP_SEVERE_TICKS,
 	});
 	let next = weave.compose(cfg.weave, strands, load, n, next_vip);
 	let vip_changed = (next_vip[0] ?? 0) != (vip_lane[0] ?? 0);
@@ -143,7 +153,8 @@ function relay(now) {
 					let nms = int(((ns?.ttfb ?? 0) * 1000) + 0.5);
 					core.event("VIP %s -> %s (%dms)", ps?.dev ?? ("#" + prev_id), ns?.dev ?? ("#" + next_id), nms);
 				}
-				vip_at = now;
+				vip_at_mono = now_m;
+				vip_severe_ticks = 0;
 			}
 			pattern = next;
 			vip_lane = next_vip;
@@ -644,7 +655,8 @@ function mean_healthy_rtt_ms() {
 }
 
 function make_minute_row(acc, now_ts) {
-	let n = max(1, acc.samples);
+	let n = max(1, acc.samples), hs = host_sys, has_h = acc.host_samples > 0;
+	let cur_mem = hs ? int((hs.mem_available_kb ?? 0) / 1024) : 0;
 	let qd = qos_drops_now().total;
 	let drop_delta = (prev_qos_drops != null && qd >= prev_qos_drops) ? (qd - prev_qos_drops) : 0;
 	prev_qos_drops = qd;
@@ -657,12 +669,12 @@ function make_minute_row(acc, now_ts) {
 		healthy: acc.healthy_min,
 		rtt_ms: mean_healthy_rtt_ms(),
 		canary_ms: snapshot?.tunnel?.canary_ms ?? 0,
-		cpu_pct: +(sprintf("%.1f", acc.cpu_sum / max(1, acc.host_samples))),
-		cpu_max: acc.cpu_max,
-		softirq_max: acc.softirq_max,
-		temp_c: acc.temp_max,
-		mem_min_mb: acc.mem_min_mb,
-		ct_max: acc.ct_max,
+		cpu_pct: has_h ? +(sprintf("%.1f", acc.cpu_sum / acc.host_samples)) : (hs?.cpu_pct ?? 0),
+		cpu_max: has_h ? acc.cpu_max : (hs?.cpu_pct ?? 0),
+		softirq_max: has_h ? acc.softirq_max : (hs?.softirq_pct ?? 0),
+		temp_c: acc.temp_max ?? hs?.temp_c,
+		mem_min_mb: acc.mem_min_mb || cur_mem,
+		ct_max: acc.ct_max || (hs?.conntrack?.count ?? 0),
 		qos_drops: drop_delta,
 	};
 }
@@ -712,7 +724,8 @@ function record_minute(now_mono, down_now, up_now) {
 }
 
 function dump_metrics(window_sec) {
-	let n = length(metrics_ring.rows), now_ts = time(), cutoff = now_ts - window_sec;
+	let n = length(metrics_ring.rows), now_ts = time(), cutoff = now_ts - window_sec + 1;
+	let max_rows = max(1, int(window_sec / METRICS_CADENCE));
 	let out = [];
 	if (n > 0) {
 		let start = n < METRICS_CAP ? 0 : metrics_ring.next;
@@ -723,7 +736,9 @@ function dump_metrics(window_sec) {
 		}
 	}
 	if (minute_acc && minute_acc.samples > 0) {
-		let a = minute_acc, s = max(1, a.samples);
+		let a = minute_acc, s = max(1, a.samples), hs = host_sys;
+		let has_h = a.host_samples > 0;
+		let cur_mem = hs ? int((hs.mem_available_kb ?? 0) / 1024) : 0;
 		push(out, {
 			ts: now_ts,
 			down_avg: int(a.down_sum / s),
@@ -733,15 +748,17 @@ function dump_metrics(window_sec) {
 			healthy: a.healthy_min,
 			rtt_ms: mean_healthy_rtt_ms(),
 			canary_ms: snapshot?.tunnel?.canary_ms ?? 0,
-			cpu_pct: +(sprintf("%.1f", a.cpu_sum / max(1, a.host_samples))),
-			cpu_max: a.cpu_max,
-			softirq_max: a.softirq_max,
-			temp_c: a.temp_max,
-			mem_min_mb: a.mem_min_mb,
-			ct_max: a.ct_max,
+			cpu_pct: has_h ? +(sprintf("%.1f", a.cpu_sum / a.host_samples)) : (hs?.cpu_pct ?? 0),
+			cpu_max: has_h ? a.cpu_max : (hs?.cpu_pct ?? 0),
+			softirq_max: has_h ? a.softirq_max : (hs?.softirq_pct ?? 0),
+			temp_c: a.temp_max ?? hs?.temp_c,
+			mem_min_mb: a.mem_min_mb || cur_mem,
+			ct_max: a.ct_max || (hs?.conntrack?.count ?? 0),
 			qos_drops: 0,
 		});
 	}
+	if (length(out) > max_rows)
+		out = slice(out, length(out) - max_rows);
 	return out;
 }
 
@@ -896,7 +913,8 @@ kick = function(delay_ms) {
 	if (kick_pending)
 		return;
 	kick_pending = true;
-	uloop.timer(delay_ms, () => {
+	kick_timer = uloop.timer(delay_ms, () => {
+		kick_timer = null;
 		kick_pending = false;
 		reconcile();
 	});
@@ -934,8 +952,10 @@ reconcile = function() {
 			tunnel_ready_for_sync = !!(snapshot?.tunnel?.running && snapshot?.tunnel?.restored);
 			pattern = weave.current();
 			let next_vip = weave.current_vip();
-			if ((next_vip[0] ?? 0) != (vip_lane[0] ?? 0))
-				vip_at = monotonic();
+			if ((next_vip[0] ?? 0) != (vip_lane[0] ?? 0) || vip_at_mono <= 0 || vip_at_mono > int(monotonic())) {
+				vip_at_mono = weave.vip_changed_at();
+				vip_severe_ticks = 0;
+			}
 			vip_lane = next_vip;
 			relay(monotonic());
 			if (!demo_active)

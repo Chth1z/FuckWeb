@@ -10,6 +10,7 @@ import * as fs from "fs";
 import { cursor } from "uci";
 import * as core from "../lib/core.uc";
 import { path } from "../lib/config.uc";
+import { load_relays } from "./tunnel.uc";
 
 const LISTS = {
 	cn: core.SHARE + "/cn-domains.gz",
@@ -52,12 +53,12 @@ function smartdns_conf(cfg) {
 		// Keep SmartDNS cache separate from Mihomo's bbolt <homedir>/cache.db.
 		sprintf("cache-file %s/smartdns.cache", core.RUN),
 		"cache-persist yes",
-		"cache-checkpoint-time 1800",
+		"cache-checkpoint-time 3600",
 		"prefetch-domain " + yn(d.prefetch),
 		"serve-expired " + yn(d.serve_expired),
 		"serve-expired-reply-ttl 2",
 		sprintf("serve-expired-ttl %d", d.serve_expired_ttl),
-		"serve-expired-prefetch-time 86400",
+		"serve-expired-prefetch-time " + (d.prefetch ? "86400" : "0"),
 		sprintf("rr-ttl-min %d", d.rr_ttl_min),
 		"rr-ttl-max 3600",
 		"rr-ttl-reply-max 60",
@@ -73,10 +74,11 @@ function smartdns_conf(cfg) {
 		"audit-enable no",
 	];
 
+	// Active speed-check is permanently disabled: SmartDNS 48.4 group speed-check
+	// leaks unmarked router TCP/ICMP probes directly out WAN to foreign answers.
 	push(conf,
 		"speed-check-mode none",
 		sprintf("server 127.0.0.1:%d", cfg.tunnel.dns_port),
-		sprintf("speed-check-mode %s -group cn", d.speed_check),
 		...doh(" -group cn -exclude-default-group"),
 		"nameserver /cn/cn",
 		"nftset /cn/#4:inet#prism#domestic4_dns");
@@ -92,6 +94,12 @@ function smartdns_conf(cfg) {
 			sprintf("domain-set -name tunnel-list -type list -file %s", tunnel_domains),
 			"nameserver /domain-set:tunnel-list/-",
 			"nftset /domain-set:tunnel-list/#4:inet#prism#tunnel4_dns");
+
+	// Resolve proxy relay entry hostnames via domestic cn DoH (matching Mihomo's
+	// proxy-server-nameserver and staying offline-capable before tunnel startup)
+	// without adding nftset rules that would bypass @relay4 / @relay_ports policy.
+	for (let h in filter(load_relays(cfg).hosts ?? [], (x) => match(x, /^[A-Za-z0-9._-]+$/)))
+		push(conf, sprintf("nameserver /%s/cn", h));
 
 	if (ad_list)
 		push(conf,

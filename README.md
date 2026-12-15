@@ -1,4 +1,4 @@
-# Prism 5.9
+# Prism 6.1.1
 
 *one beam, twenty-one wavelengths.*
 
@@ -6,7 +6,7 @@
 
 - **系統架構總覽**：[ARCHITECTURE.md](ARCHITECTURE.md) · **細部設計與不變量**：[prism/etc/prism/ARCHITECTURE.md](prism/etc/prism/ARCHITECTURE.md)
 - **前端 HTTP / ubus API 規範**：[API.md](API.md)
-- **5.8.0 工程與驗證報告**：[ENGINEERING_REPORT.md](ENGINEERING_REPORT.md)
+- **工程與線上驗證報告**：[ENGINEERING_REPORT.md](ENGINEERING_REPORT.md)
 - **歷史設計規格（歸檔參考）**：[DEVICE_ROUTING_DESIGN.md](DEVICE_ROUTING_DESIGN.md) · [DESIGN.md](DESIGN.md)
 - **控制台面板**：<http://192.168.16.1/prism/>（局域網內只讀狀態免登錄；修改配置或檢視連線流表須使用路由器帳號登錄）
 
@@ -49,18 +49,19 @@ flowchart TB
 
 ---
 
-## 二、 現行架構重點（5.9.1）
+## 二、 現行架構重點（6.1.1 長期維護版）
 
-1. **單次封包計帳與雙向獨立 Burst-Harvest（[weave.uc](prism/usr/share/prism/mod/weave.uc) & [prism.nft.ut](prism/usr/share/prism/tpl/prism.nft.ut)）**
-   - `postrouting` 在單一規則 `oifname @strands_up jump acct_wan_up` 累加出站計數；每條線路上下行獨立依 `clamp(tokens + (CIR - rate) * dt, 0, 1MB)` 積分，再依剩餘容量、可用突發信用與阻尼平滑後的 HTTP 探測品質分配 `@pattern` 權重。
-   - `@vip_lane`（遊戲/實時流量與 `<=1500B` VIP 封包）依 CIR 比例滯回與 90 秒最小駐留冷卻穩定鎖定低延遲非 MPTCP 線路；當健康線路 $\ge 4$ 條時從 `@pattern` 收割池排除，與在役 MPTCP 端點保持互斥。
-2. **原子化防洩漏與嚴格模式 A 設備隔離（[kernel.uc](prism/usr/share/prism/mod/kernel.uc)、[guard.uc](prism/usr/share/prism/mod/guard.uc)、[identity.uc](prism/usr/share/prism/mod/identity.uc)）**
-   - 強制 `fail_open = 0` 與 `remainder = "tunnel"`，主規則與 `inet prism_guard` 於單一 `nft -f` 交易同步更新，開機尚未完成第一輪協調前即由 [30-prism-guard.nft](prism/usr/share/nftables.d/ruleset-post/30-prism-guard.nft) 預設 `drop` 阻斷未授權轉發。
-   - 透過 `@relay_ports`（`ipv4_addr . inet_proto . inet_service`）僅放行中繼協定與埠，若中繼 IP 與 `@domestic4` 重疊，其餘連接埠仍在 `@domestic4` 前強制轉入 `divert`。
-   - DHCP 熱插拔經 [50-prism](prism/etc/hotplug.d/dhcp/50-prism) → [dhcp.uc](prism/usr/share/prism/bin/dhcp.uc) 記錄指紋並觸發協調，使 `@verified_pairs` 與 `prism_guard` 永遠同步更新，防止靜態搶佔或跨設備串線。
-3. **低開銷控制面與無 Swap 記憶體調校（[facts.uc](prism/usr/share/prism/lib/facts.uc)、[prismd.uc](prism/usr/share/prism/prismd.uc)、[api.uc](prism/usr/share/prism/mod/api.uc)、[host.uc](prism/usr/share/prism/mod/host.uc)）**
-   - 以原生 `rtnl` 查詢介面/鄰居/橋表，`series.uc` 使用 O(1) 環形緩衝區，24 小時 1 分鐘遙測按整分鐘邊界對齊；設備掃描、QoS 統計與 Mihomo 輪詢採用 4 秒週期與非阻塞 `uloop.process`；`connections` 透過 `uloop.task` 背景串流讀取 `/proc/net/nf_conntrack` 前 400 大流並附帶單調時間戳。
-   - [99-prism.conf](prism/etc/sysctl.d/99-prism.conf)、[host.uc](prism/usr/share/prism/mod/host.uc) 與 [init.d/prism](prism/etc/init.d/prism) 針對 488 MB 無 Swap 路由器配置 socket buffer（預設 `212992`，TCP 上限 `8 MiB`）、`nf_conntrack_max`（`65536`）、Mihomo `GOMEMLIMIT=96MiB`、SmartDNS 16,384 條目快取、約 4 ms HTB burst 與單向 10 MiB（`2 MiB / 4 MiB / 4 MiB`）`fq_codel` 佇列記憶體上限。
+1. **單次封包計帳、時延感知零槽避障 Burst-Harvest 與單調時鐘 VIP 專線（[weave.uc](prism/usr/share/prism/mod/weave.uc) & [prism.nft.ut](prism/usr/share/prism/tpl/prism.nft.ut)）**
+   - `postrouting` 在單一規則 `oifname @strands_up jump acct_wan_up` 累加出站計數；每條線路上下行獨立依 `clamp(tokens + (CIR - rate) * dt, 0, 1MB)` 積分，結合相對丟包基線 `rel_loss`、`max(rate, now * 0.75)` 快速突發感知與阻尼相對時延因子 `ttfb_q`（日間低時延均勻散佈、晚高峰自動避讓高延遲慢速線路）分配 `@pattern` 權重；當令牌耗盡且接近限速膝點（`tokens <= 12%` 且負載 `>= 85% CIR`）時直接賦予 **0 槽位**，徹底屏蔽尾丟包線路。
+   - `@vip_lane` 綜合 TTFB、相對丟包、令牌赤字與衰減峰值評分，由 `prismd` 以單調時鐘維護 180 秒最小駐留與連續 3 秒重載逃生門檻（`reconcile` 保留仍健康有效的現有 VIP）；通用小包 UDP 准入收緊至 `<= 400B` 並經 `@udp_vip_meter`（`12/min burst 6`）防洪，且僅對 `ct bytes >= 8MB && meta length > 800` 的大包流清除 `0x100` 優先位，使長時電競/語音小包流全程留在 `1:10` 不降階。
+2. **全鏈路零洩漏、零閃存磨損與 `<80ms` Mode A 極速重連（[kernel.uc](prism/usr/share/prism/mod/kernel.uc)、[guard.uc](prism/usr/share/prism/mod/guard.uc)、[identity.uc](prism/usr/share/prism/mod/identity.uc)、[dns.uc](prism/usr/share/prism/mod/dns.uc)）**
+   - 強制 `fail_open = 0`、`remainder = "tunnel"`、`fullcone = 0`（嚴格狀態化對稱/端口受限 Masquerade，封堵共享上游 L2 網段的入站 UDP 穿透）與無條件 `speed-check-mode none`（徹底杜絕 SmartDNS 針對解析結果直發未標記境外 TCP/ICMP 探針）；WAN 區僅保留 `Allow-DHCP-Renew`（停用 `Allow-Ping`、IPv6 與 IPSec/ISAKMP 暴露規則，21 條 `vwan*` 在上游二層完全隱身）。國內解析與代理中繼入口域名（`nameserver /<relay_host>/cn`，對齊 Mihomo `proxy-server-nameserver` 國內 GTM 並脫離隧道冷啟動依賴）採用阿里雲 + DNSPod 雙廠商 DoH `fastest-response` 並經 `output -> weave_out` 多線編織；國內 ICMP 經 `direct_ok`（`0x20000000`）放行而境外 ICMP 在 `divert` 嚴格丟棄；`100.64.0.0/10` 納入正式分流；`policy == "block"` 終端暫停 Mihomo TProxy 監聽埠並保留節點選擇記憶。
+   - `guard.uc` 以內聯候選腳本校驗 `nft -c`，僅在核心原子交易成功後於 `guard.commit()` 更新閃存 `/etc/prism/guard.nft`，並自動偵測自癒被清空的核心 `prism_guard verified_pairs` 集合。
+   - DHCP 熱插拔經 [50-prism](prism/etc/hotplug.d/dhcp/50-prism) → [dhcp.uc](prism/usr/share/prism/bin/dhcp.uc) 對已建檔非封鎖終端立即執行 `identity.fast_admit()`（`<80ms` 原子同步 `prism` 與 `prism_guard` `@verified_pairs`），配合 `kernel.apply()` 內 `identity` 鎖、`fresh_pairs()` 與 7 天過期未建檔 `dhcp_obs`/`lan_names` 自動回收，消除跨進程 TOCTOU 窗口與長時 tmpfs 堆積。
+3. **端到端 QoS → Wi-Fi 6 WMM/AQL 整機融合、百兆 GSO 防阻塞與原生控制台（[99-prism.conf](prism/etc/sysctl.d/99-prism.conf)、[host.uc](prism/usr/share/prism/mod/host.uc)、[provision.json](prism/etc/prism/provision.json)、[www/prism](prism/www/prism/)）**
+   - `postrouting` `1:10` TCP 控制幀嚴格收斂至 `SYN|FIN|RST <= 128B`（根除同流 TCP 亂序），豁免 `@relay_ports` UDP 隧道的 `64MB -> 1:30` 降階，並在 `acct_lan_down` 將下行優先級精準映射至 `hostapd` RFC 8325 `qos_map_set`（`1:10 <=512B -> EF / AC_VO`、`1:10 >512B -> CS4 / AC_VI`、`1:30 -> LE 0x01 / AC_BK`，不污染 WAN 出站 DSCP）；雙向對稱鉗制 `SYN` / `SYN+ACK` MSS（`1440`），並在百兆鏈路上將 `wan`/`vwan*` `gso_max_size` 鉗制至 `4500B`（串行化延遲由 `5.24ms` 降至 `0.36ms`）、`eth0`/`wan` GRO 與 `br-lan` GSO 鉗制至 `9000B`。
+   - 針對 488 MB 無 Swap 與無硬體 RTC 整機宣告式收斂：停用與 RPS/HTB 衝突的 `packet_steering`、`bridger`（同步清除殘留 `clsact` 佇列）、`autoreboot` 與開機 `arpbind`（並移除 `/etc/hotplug.d/iface/50-arpbind` 熱插拔鉤子），配置純 IPv4 備援 NTP（`203.107.6.88`、`use_dhcp=0`）及每 7 天一次的 `/etc/prism/state/clock.anchor` 斷電冷啟動時鐘錨點（杜絕長時零寫盤後斷電導致 Portal/DoH TLS 證書未生效死鎖），並實現按射頻獨立的 Wi-Fi 6 韌體假死（`survey_frozen`）與單頻掉線自癒；關閉 `/tmp` 核心轉儲炸彈（`core_pattern=|/bin/false`、`suid_dumpable=0`），顯式設定 `tcp_mem = 40/56/80 MiB`、`tcp_rmem/wmem` 上限 `3/2 MiB`、`tcp_slow_start_after_idle = 0`、`tcp_notsent_lowat = 32768`；啟用單跳 CPU1–3 RPS、`eth0` 16 佇列按核 XPS 及冪等 Wi-Fi 6 AQL（`aql_threshold = 6000 us`、`VO/VI 1500/4000`、`BE/BK 2500/6000`）。
+   - 原生 ES6 控制台支援折射頁 `TW-HOME` 與每設備內聯節點切換、離線檔案兩段式遺忘、多 MAC/多 IP 流表過濾、單波長鎖定上下行雙軌示波器，以及藍圖頁 46 項實時不變量巡檢。
 
 ---
 
@@ -69,8 +70,8 @@ flowchart TB
 ```text
 README.md                    專案入口與維護操作手冊
 ARCHITECTURE.md              根目錄架構索引
-API.md                       Prism 5.8 前端 HTTP / ubus API 規範（與 rpcd ACL 對應）
-ENGINEERING_REPORT.md        5.8.0 診斷實測、改動摘要與部署後驗證記錄
+API.md                       Prism 6.1 前端 HTTP / ubus API 規範（與 rpcd ACL 對應）
+ENGINEERING_REPORT.md        工程診斷實測、改動摘要與線上部署驗證記錄
 DESIGN.md                    5.0 原始實體測試與數學基線（歸檔參考）
 DEVICE_ROUTING_DESIGN.md     多設備隔離與認證設計規格（階段性歸檔參考）
 prism/                       路由器根目錄鏡像（/etc、/lib、/usr、/www）

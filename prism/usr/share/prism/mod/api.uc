@@ -289,17 +289,19 @@ export function methods(d) {
 					push(relays, { name: spec.name, type: all[spec.name]?.type ?? spec.type ?? "", delay: delay(all[spec.name]) });
 				}
 				let profiles = identity.load_store()?.profiles ?? [];
-				let tw_now = all["TW-HOME"]?.now ?? "";
+				let relays_saved = identity.load_relays_state();
+				let tw_now = all["TW-HOME"]?.now ?? relays_saved._tw_home ?? "";
 				let counts = {}, groups = map(profiles, (p) => {
-					let sel = all[p.group_name]?.now ?? "";
+					let sel = all[p.group_name]?.now ?? relays_saved[p.uid] ?? "TW-HOME";
 					let eff = (sel == "TW-HOME" && length(tw_now)) ? tw_now : sel;
-					if (length(eff))
+					if (p.policy != "block" && length(eff))
 						counts[eff] = (counts[eff] ?? 0) + 1;
 					return {
 						uid: p.uid,
 						group_name: p.group_name,
 						anchor_mac: p.anchor_mac,
 						port: p.port,
+						policy: p.policy ?? "auto",
 						now: sel,
 					};
 				});
@@ -314,6 +316,7 @@ export function methods(d) {
 					reachable: true,
 					selected: majority || tw_now || relays[0]?.name || "TW-HOME",
 					tw_home: tw_now,
+					tw_home_choices: all["TW-HOME"]?.all ?? [],
 					auto: tw_now,
 					relays,
 					groups,
@@ -477,10 +480,9 @@ export function methods(d) {
 				let name = req.args?.name ?? "", grp_in = req.args?.group ?? "";
 				if (!length(name))
 					return { ok: false, error: "missing relay name" };
-				let grp = "TW-HOME", save_key = "_tw_home";
+				let grp = "TW-HOME", save_key = "_tw_home", prof = null;
 				if (length(grp_in) && grp_in != "TW-HOME") {
 					let profiles = identity.load_store()?.profiles ?? [];
-					let prof = null;
 					for (let p in profiles) {
 						if (p.uid == grp_in || p.group_name == grp_in) {
 							prof = p;
@@ -491,6 +493,19 @@ export function methods(d) {
 						return { ok: false, error: "unknown group" };
 					grp = prof.group_name;
 					save_key = prof.uid;
+				}
+				if (prof?.policy == "block") {
+					let valid = name == "TW-HOME" || length(filter(tunnel.load_relays(d.cfg()).proxies ?? [], (r) => r.name == name)) > 0;
+					if (!valid)
+						return { ok: false, error: "unknown relay" };
+					identity.with_identity_lock(() => {
+						let rel = identity.load_relays_state();
+						rel[save_key] = name;
+						identity.save_relays_state(rel);
+					});
+					d.selected(grp, name);
+					core.event("TUNNEL relay saved (blocked profile): %s -> %s", grp, name);
+					return { ok: true };
 				}
 				let ok = tunnel.select_relay(d.cfg(), lan_ip(), grp, save_key, name);
 				if (ok) {

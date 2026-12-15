@@ -227,7 +227,7 @@ function build_config(cfg, lan_ip, proxies, profiles) {
 	let choices = has_tw ? [ "TW-HOME", ...names ] : slice(names);
 	let sorted_profiles = sort(slice(profiles ?? []), (a, b) => (a.port ?? 0) - (b.port ?? 0));
 	for (let p in sorted_profiles) {
-		if (!p.uid || !p.port || !p.group_name)
+		if (p.policy == "block" || !p.uid || !p.port || !p.group_name)
 			continue;
 		let lname = "in-" + p.uid;
 		push(listeners, { name: lname, type: "tproxy", port: p.port, listen: c.listen_addr, udp: true });
@@ -423,6 +423,8 @@ export function restore_selected(cfg, lan_ip, profiles) {
 		}
 	}
 	for (let p in profiles) {
+		if (p.policy == "block")
+			continue;
 		let g = live[p.group_name];
 		if (!g) {
 			all_ok = false;
@@ -496,17 +498,44 @@ export function reload(cfg, lan_ip, profiles) {
 	return reload_raw(cfg, lan_ip, profiles).ok;
 };
 
-// Delay through TW-HOME (falling back to working VPS relays or mixed-in).
+// Delay through TW-HOME first; if it fails, probe fallback VPS relays in
+// parallel so a dead primary never stalls reconcile for 20-25 seconds.
 function canary(cfg, lan_ip) {
 	let c = cfg.tunnel;
-	for (let grp in [ "TW-HOME", "JP-Lightsail-VLESS", "JP-Lightsail-HY2", "US-LA-VLESS", "US-LA-Hy2" ]) {
-		let r = api(cfg, lan_ip, "GET", sprintf("/proxies/%s/delay?timeout=%d&url=%s", urlenc(grp), c.canary_timeout, urlenc(c.canary_url)));
-		let m = match(r.body, /"delay":([0-9]+)/);
-		if (m && int(m[1]) > 0)
-			return int(m[1]);
+	let ms = min(max(1000, int(c.canary_timeout ?? 5000)), 3000);
+	let sec = max(2, int((ms + 1000) / 1000));
+	let r0 = api(cfg, lan_ip, "GET", sprintf("/proxies/%s/delay?timeout=%d&url=%s", urlenc("TW-HOME"), ms, urlenc(c.canary_url)));
+	let m0 = match(r0.body, /"delay":([0-9]+)/);
+	if (m0 && int(m0[1]) > 0)
+		return int(m0[1]);
+
+	let fallbacks = [ "JP-Lightsail-VLESS", "JP-Lightsail-HY2", "US-LA-VLESS", "US-LA-Hy2" ];
+	let auth = core.shq("Authorization: Bearer " + (core.read(SECRET) ?? ""));
+	let cmds = [];
+	for (let grp in fallbacks) {
+		let url = sprintf("http://%s:%d/proxies/%s/delay?timeout=%d&url=%s",
+			lan_ip, c.controller_port, urlenc(grp), ms, urlenc(c.canary_url));
+		push(cmds, sprintf(
+			"( out=$(curl -4 --noproxy '*' -m %d -sS -H %s %s 2>/dev/null || true); printf '%%s %%s\\n' %s \"$out\" ) &",
+			sec, auth, core.shq(url), core.shq(grp)));
 	}
-	let code = trim(core.sh(sprintf("curl -4 -m 8 -sS -o /dev/null -w '%%{http_code}' -x http://127.0.0.1:%d %s 2>/dev/null",
-		c.mixed_port, core.shq(c.canary_url))).out);
+	push(cmds, "wait");
+	let delays = {};
+	for (let line in split(core.sh(join("\n", cmds)).out, "\n")) {
+		let sp = index(line, " ");
+		if (sp <= 0)
+			continue;
+		let grp = substr(line, 0, sp), body = substr(line, sp + 1);
+		let m = match(body, /"delay":([0-9]+)/);
+		if (m && int(m[1]) > 0)
+			delays[grp] = int(m[1]);
+	}
+	for (let grp in fallbacks)
+		if (delays[grp] > 0)
+			return delays[grp];
+
+	let code = trim(core.sh(sprintf("curl -4 -m %d -sS -o /dev/null -w '%%{http_code}' -x http://127.0.0.1:%d %s 2>/dev/null",
+		sec, c.mixed_port, core.shq(c.canary_url))).out);
 	return (code == "204" || code == "200") ? 1 : 0;
 }
 

@@ -2,9 +2,9 @@
  * PRISM — View 04: Merged Wide Device Policy Matrix & Live Flows Explorer
  * ============================================================================ */
 
-import { S, desatObsidianRgb, opticalLoad, fmtRate, fmtRateCompact, fmtBytes } from '../state.js?v=5.9.1';
-import { $, $$, el, setTxt, setCls, setTitle, setVar, setStyleProp } from '../dom.js?v=5.9.1';
-import { write, openLoginModal } from '../api.js?v=5.9.1';
+import { S, desatObsidianRgb, opticalLoad, fmtRate, fmtRateCompact, fmtBytes } from '../state.js?v=6.1.1';
+import { $, $$, el, setTxt, setCls, setTitle, setVar, setStyleProp } from '../dom.js?v=6.1.1';
+import { write, openLoginModal } from '../api.js?v=6.1.1';
 
 const POLICIES = ['auto', 'game', 'direct', 'tunnel', 'block'];
 const POLICY_META = {
@@ -61,11 +61,23 @@ function compareStableTie(a, b) {
   return String(a.mac || '').localeCompare(String(b.mac || ''));
 }
 
+function devIps(d) {
+  if (Array.isArray(d?.ips) && d.ips.length) return d.ips;
+  return d?.ip ? [d.ip] : [];
+}
+
 function devEffectiveRates(d, flowByIp) {
-  const f = (d?.ip && flowByIp[d.ip]) ? flowByIp[d.ip] : null;
-  const down = Math.max(Number(d?.down) || 0, f?.down || 0);
-  const up = Math.max(Number(d?.up) || 0, f?.up || 0);
-  const count = f?.count || 0;
+  let fDown = 0, fUp = 0, count = 0;
+  for (const ip of devIps(d)) {
+    const f = flowByIp[ip];
+    if (f) {
+      fDown += f.down || 0;
+      fUp += f.up || 0;
+      count += f.count || 0;
+    }
+  }
+  const down = Math.max(Number(d?.down) || 0, fDown);
+  const up = Math.max(Number(d?.up) || 0, fUp);
   return { down, up, count };
 }
 
@@ -81,8 +93,8 @@ function compareDevices(a, b, mode, byIp) {
     const tb = rb.down + rb.up;
     if (tb !== ta) return tb - ta;
   } else if (mode === 'flows') {
-    const fa = byIp[a.ip]?.count || 0;
-    const fb = byIp[b.ip]?.count || 0;
+    const fa = devEffectiveRates(a, byIp).count;
+    const fb = devEffectiveRates(b, byIp).count;
     if (fb !== fa) return fb - fa;
   }
   return compareStableTie(a, b);
@@ -257,7 +269,19 @@ function createDeviceCard(mac) {
     class: 'dev-rename-btn',
     title: '修改終端別名'
   }, '✎');
+  const forgetBtn = el('button', {
+    type: 'button',
+    class: 'dev-forget-btn',
+    title: '忘記此離線終端檔案（移出 Mode A 白名單）',
+    style: 'display:none'
+  }, '✕');
 
+  const relaySel = el('select', {
+    class: 'bp-input dev-relay-sel',
+    title: '切換此終端專屬隧道出口節點',
+    'aria-label': '終端專屬出口節點',
+    style: 'display:none'
+  });
   const linkEl = el('span', { class: 'c-sec dev-link' });
   const flowsEl = el('span', { class: 'c-blue dev-flows-tag' });
   const ipRateEl = el('span', { class: 'c-muted dev-ip-rate' });
@@ -299,11 +323,67 @@ function createDeviceCard(mac) {
     tabindex: '0'
   },
     el('div', { class: 'dev-nav-top' },
-      el('div', { class: 'dev-title-group' }, dotEl, nameEl, renameInput, renameBtn),
-      el('div', { class: 'row-flex' }, linkEl, flowsEl)
+      el('div', { class: 'dev-title-group' }, dotEl, nameEl, renameInput, renameBtn, forgetBtn),
+      el('div', { class: 'row-flex' }, relaySel, linkEl, flowsEl)
     ),
     el('div', { class: 'dev-nav-sub' }, ipRateEl, pillBar)
   );
+
+  relaySel.addEventListener('click', (e) => e.stopPropagation());
+  relaySel.addEventListener('keydown', (e) => e.stopPropagation());
+  relaySel.addEventListener('change', (e) => {
+    e.stopPropagation();
+    const d = card._dev;
+    const nextRelay = relaySel.value;
+    if (!d || !d.uid || !nextRelay) return;
+    const prevRelay = d.relay || 'TW-HOME';
+    if (nextRelay === prevRelay) return;
+    const applyRelay = () => {
+      d.relay = nextRelay;
+      syncDeviceCard(card, d, card._dr, S.selectedDeviceMac === mac);
+      write('select', { name: nextRelay, group: d.uid }, `${d.name || d.host || d.mac} 出口已切換至 ${nextRelay}`);
+    };
+    if (!S.session) {
+      relaySel.value = prevRelay;
+      openLoginModal(applyRelay);
+      return;
+    }
+    applyRelay();
+  });
+
+  let forgetArmTimer = null;
+  const resetForgetArm = () => {
+    if (forgetArmTimer) {
+      clearTimeout(forgetArmTimer);
+      forgetArmTimer = null;
+    }
+    forgetBtn.classList.remove('armed');
+    forgetBtn.textContent = '✕';
+  };
+  forgetBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const d = card._dev;
+    if (!d || d.online) return;
+    const doForget = async () => {
+      if (!forgetBtn.classList.contains('armed')) {
+        forgetBtn.classList.add('armed');
+        forgetBtn.textContent = '忘記?';
+        forgetArmTimer = setTimeout(resetForgetArm, 3200);
+        return;
+      }
+      resetForgetArm();
+      const macs = Array.isArray(d.bound_macs) && d.bound_macs.length ? [...d.bound_macs] : [d.mac];
+      const label = d.name || d.host || d.mac;
+      for (let i = 0; i < macs.length; i++) {
+        await write('claim', { mac: macs[i], action: 'forget' }, i === macs.length - 1 ? `已忘記終端檔案 ${label}` : undefined);
+      }
+    };
+    if (!S.session) {
+      openLoginModal(doForget);
+      return;
+    }
+    doForget();
+  });
 
   card.addEventListener('click', () => {
     if (editingMac === mac) return;
@@ -359,18 +439,24 @@ function createDeviceCard(mac) {
   });
   renameInput.addEventListener('blur', () => finishRename(true));
 
-  card._refs = { dotEl, nameEl, renameInput, renameBtn, linkEl, flowsEl, ipRateEl, pillBtns };
+  card._refs = { dotEl, nameEl, renameInput, renameBtn, forgetBtn, relaySel, resetForgetArm, linkEl, flowsEl, ipRateEl, pillBtns };
   return card;
 }
 
 function syncDeviceCard(card, d, dr, isSelected) {
   card._dev = d;
   card._dr = dr;
+  const r = card._refs;
   const label = d.name || d.host || d.mac.slice(-8);
   const policy = d.policy || 'auto';
   const totalBps = (dr?.down || 0) + (dr?.up || 0);
   const radio = d.signal ? ` ${d.signal}dBm` : '';
-  const relayTag = d.relay ? ` · ${d.relay}` : '';
+  const relays = Array.isArray(S.tunnel?.relays) ? S.tunnel.relays : [];
+  const hasRelayPicker = !!(d.uid && relays.length > 0 && policy !== 'block');
+  const curRelay = d.relay || 'TW-HOME';
+  const relayTag = (!hasRelayPicker && d.relay) ? ` · ${d.relay}` : '';
+  const ips = devIps(d);
+  const extraIps = ips.length > 1 ? `+${ips.length - 1}IP` : '';
   const macCnt = (d.bound_macs?.length || 1) > 1 ? ` · ${d.bound_macs.length}MAC` : '';
   const linkTxt = `${d.link || 'wired'}${radio}`;
   const hasFlows = !!(S.session && dr.count > 0);
@@ -378,13 +464,44 @@ function syncDeviceCard(card, d, dr, isSelected) {
   const rateStr = totalBps > 50
     ? ` · ↓${fmtRateCompact(dr.down)} ↑${fmtRateCompact(dr.up)}`
     : relayTag;
-  const ipRateTxt = `${d.ip || d.mac.slice(-8)}${rateStr}`;
+  const ipBase = d.ip ? `${d.ip}${extraIps}` : d.mac.slice(-8);
+  const ipRateTxt = `${ipBase}${rateStr}`;
   const editing = editingMac === d.mac;
-  const sig = `${d.online ? 1 : 0}|${isSelected ? 1 : 0}|${policy}|${editing ? '' : label}|${linkTxt}|${flowTxt}|${ipRateTxt}|${d.group_name || ''}|${d.down_bytes || 0}|${d.up_bytes || 0}|${macCnt}|${Math.round(opticalLoad(totalBps, 6, 0.10) * 160)}`;
+
+  if (hasRelayPicker) {
+    r.relaySel.style.display = '';
+    r.relaySel.classList.toggle('dim', policy === 'direct');
+    const twNow = S.tunnel?.tw_home || '';
+    const rOptSig = `${twNow}|` + relays.map(x => `${x.name}:${x.delay || 0}`).join(';');
+    if (card._relayOptSig !== rOptSig && document.activeElement !== r.relaySel) {
+      card._relayOptSig = rOptSig;
+      r.relaySel.innerHTML = '';
+      const twShort = twNow
+        ? twNow.replace(/【[^】]*】/g, '').replace(/^[^\w\u4e00-\u9fff]+/, '').split(/[丨|]/)[0].trim().slice(0, 6)
+        : '';
+      r.relaySel.appendChild(el('option', { value: 'TW-HOME', selected: curRelay === 'TW-HOME' },
+        twShort ? `TW-HOME · ${twShort}` : 'TW-HOME'));
+      for (const x of relays) {
+        if (!x || !x.name) continue;
+        const txt = (x.delay || 0) > 0 ? `${x.name} (${x.delay}ms)` : x.name;
+        r.relaySel.appendChild(el('option', { value: x.name, selected: curRelay === x.name }, txt));
+      }
+    }
+    if (document.activeElement !== r.relaySel && r.relaySel.value !== curRelay) {
+      r.relaySel.value = curRelay;
+    }
+  } else {
+    r.relaySel.style.display = 'none';
+  }
+
+  const showForget = !d.online && !!d.uid && !editing;
+  if (!showForget && r.forgetBtn.classList.contains('armed')) r.resetForgetArm();
+  r.forgetBtn.style.display = showForget ? '' : 'none';
+
+  const sig = `${d.online ? 1 : 0}|${isSelected ? 1 : 0}|${policy}|${curRelay}|${hasRelayPicker ? 1 : 0}|${editing ? '' : label}|${linkTxt}|${flowTxt}|${ipRateTxt}|${d.group_name || ''}|${d.down_bytes || 0}|${d.up_bytes || 0}|${macCnt}|${Math.round(opticalLoad(totalBps, 6, 0.10) * 160)}`;
   if (card._renderSig === sig) return;
   card._renderSig = sig;
 
-  const r = card._refs;
   const vis = deviceTileVisual(policy, !!d.online, totalBps);
 
   setCls(card, `dev-nav-item ${d.online ? 'online' : 'offline'} ${isSelected ? 'active' : ''}`);
@@ -453,7 +570,7 @@ function renderDeviceMenu(devs, quarantine, byIp, totalFlows) {
   const q = S.devMenuQuery || '';
   const filtered = devs.filter(d => {
     if (!q) return true;
-    const text = `${d.name || ''} ${d.host || ''} ${d.ip || ''} ${d.mac || ''}`.toLowerCase();
+    const text = `${d.name || ''} ${d.host || ''} ${devIps(d).join(' ')} ${(d.bound_macs || [d.mac]).join(' ')} ${d.relay || ''}`.toLowerCase();
     return text.includes(q);
   });
 
@@ -575,14 +692,17 @@ function renderConnections(devs, selectedDev, rows) {
   const devNameByIp = {};
   let devsSig = '';
   for (const d of devs) {
-    if (d.ip) {
-      const label = d.name || d.host || d.ip;
-      devNameByIp[d.ip] = label;
-      devsSig += `${d.ip}=${label};`;
+    const ips = devIps(d);
+    const label = d.name || d.host || d.ip || d.mac;
+    for (const ip of ips) {
+      devNameByIp[ip] = label;
+      devsSig += `${ip}=${label};`;
     }
   }
 
-  const selIp = selectedDev?.ip || '';
+  const selIpList = selectedDev ? devIps(selectedDev) : [];
+  const selIp = selIpList.join(',');
+  const selIpSet = selectedDev ? new Set(selIpList) : null;
   const curKey = { rows, selIp, route: S.connFilter.route, q: S.connFilter.q, devsSig };
   if (lastConnRender &&
       lastConnRender.rows === curKey.rows &&
@@ -596,7 +716,7 @@ function renderConnections(devs, selectedDev, rows) {
 
   const q = S.connFilter.q;
   const filtered = rows.filter(f => {
-    if (selectedDev && (!selectedDev.ip || f.src !== selectedDev.ip)) return false;
+    if (selectedDev && (!selIpSet.size || !selIpSet.has(f.src))) return false;
     if (S.connFilter.route === 'direct' && (f.route !== 'direct' || f.vip)) return false;
     if (S.connFilter.route === 'tunnel' && f.route !== 'tunnel') return false;
     if (S.connFilter.route === 'vip' && !f.vip) return false;

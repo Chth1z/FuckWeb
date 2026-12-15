@@ -51,32 +51,32 @@ DNS 全程防劫持。运行在 ImmortalWrt（fw4 / nftables / procd / ucode）�
 0. `strands.site` + `strands.steer`  凭网关 MAC 认出站点 → 决定是否聚合 → 把额外身份的接口拉起或放下
 1. `strands.discover`  找出当前存在的线路，网关/网段取自各自的 DHCP 租约
 2. `kernel.plumb`      每条线路的路由表与策略规则（必须先于探测：绑定线路的探测要靠它出得去）
-3. `strands.check`     到期的线路做 HTTP 探测 → 失败的走 portal 登录 → 得出健康集合
-4. `identity.reconcile` 核对设备和地址配对，再由 `tunnel.observe`    渲染并校验 mihomo 配置 → 存活 / 金丝雀 → 是否承载流量
-5. `weave.plan`        图样与锚对当前健康集合是否仍有效，无效则重排；只剩一条线路时不编织
-6. `kernel.apply`      默认路由覆盖 + nft（一个原子事务，只含变化的单元）
+3. `strands.check`     到期的线路做 20ms 微错峰 HTTP 204 探测 → 失败的走 portal 登录 → 得出健康集合
+4. `identity.reconcile` 核对设备指纹与地址配对，再由 `tunnel.observe` 渲染并校验 mihomo 配置（`block` 档案跳过监听器；主中继异常时并行探测备援金丝雀，最坏耗时 ≤3.5s）
+5. `weave.plan`        校验当前图样与 VIP 是否对健康集合仍有效（有效则保留现有 VIP，交由 prismd 按实时负载优化）；只剩一条线路时不编织
+6. `kernel.apply`      在 `identity` 锁内刷新 `fresh_pairs`，将默认路由覆盖、`inet prism` 变化单元与 `inet prism_guard` 合并为同一原子 `nft -f` 事务（提交成功后才落盘静态 `/etc/prism/guard.nft`）
 7. `dns.apply` `host.apply` `wifi.apply`
 8. `doctor.run` → LED → 写快照
 
 ## 内核：`table inet prism`
 
 ```
-LAN 包
- │ DNS 53 → 本机解析器；DoT 853 在 guard 拒绝
+LAN 包 (TCP / UDP / ICMP；100.64.0.0/10 移出 @local4 正常进入分类)
+ │ DNS 53 → 本机解析器；DoT 853 在 guard 以 icmpx admin-prohibited 拒绝
  ▼
  prerouting → classify
      dev_block / 未认证 MAC . IPv4 → drop
-     已配置的中继 IP . 协议 . 端口 → direct_ok
-     拒绝的 QUIC → reject
+     已配置的中继 IP . TCP|UDP . 端口 → direct_ok
+     拒绝的 QUIC (UDP/443) → reject
      dev_direct → direct_ok；dev_tunnel → divert
      中继其他端口 / tunnel4 / tunnel4_dns → divert
-     domestic4 / domestic4_dns → direct_ok
+     domestic4 / domestic4_dns → direct_ok（含国内 ICMP）
      其余 → divert
  direct_ok → weave → packet mark 加 0x20000000
- divert → 按 MAC 投递独立的 TProxy 端口，未匹配设备丢弃
+ divert → 境外/强制隧道 ICMP 直接 drop；其余 TCP/UDP 按 MAC 投递独立的 TProxy 端口，未匹配或 block 设备丢弃
 
-隧道自己发出的包 (routing-mark 0x8000)
-   output (route) → jump weave   隧道流量同样编织到所有线路
+路由器自身出站包
+   output (route) → 隧道流量 (routing-mark 0x8000) 及国内 DoH 上游 (cn_doh_ips) → jump weave_out
 ```
 
 - 标记位：`0xff` 线路编号，`0x4000` 已交给隧道，`0x8000` 隧道自身出站。
@@ -108,19 +108,21 @@ LAN 包
 
 **VIP 与线路调度**
 
-每秒从 nft 线路集合分别读取收发字节。每个方向的余量按 `clamp(旧余量 + CIR × 实际间隔 − 已传字节, 0, 1000000)` 更新，CIR 默认 1,250,000 B/s，可由 `strand_kbit` 指定。两个方向取较小余量。按平滑速率计算的剩余带宽、余量及 HTTP 探测成功率决定新连接份额。历史曲线保留 720 个样本，约每两秒更新一次。
+每秒从 nft 线路集合分别读取收发字节。每个方向的余量按 `clamp(旧余量 + CIR × 实际间隔 − 已传字节, 0, 1000000)` 更新，CIR 默认 1,250,000 B/s，可由 `strand_kbit` 指定。两个方向取较小余量。`harvest` 结合相对丢包基线 `rel_loss`、`max(平滑速率, 瞬时速率 × 0.75)` 与阻尼相对延迟因子 `ttfb_q`（低 RTT 时近似 1.0，晚高峰自动下调高 RTT 慢线路份额，区间 `[0.35, 1.0]`）计算新连接份额；当令牌余量 `<= 12%` 且负载 `>= 85% CIR` 时直接赋 **0 槽位**，彻底保护耗尽限速桶的线路冷却回血。历史曲线保留 720 个样本，约每两秒更新一次。
 
-VIP 选举考虑首字节时间、探测失败及收发负载。有其他健康候选时避开 MPTCP 端点。至少四条健康线路时，普通流的槽位排除 VIP。VIP 连接达到 50 MB 时只清除优先级位，原 NAT 线路保留。
+VIP 选举综合首字节时间、相对丢包、收发负载、令牌赤字与衰减峰值，并在 `prismd` 内存维护单调时钟 180 秒最小驻留与连续 3 秒重载逃生门槛（`reconcile` 在现有 VIP 仍健康合规时保持不动）。有其他健康候选时避开 MPTCP 端点；至少四条健康线路时，普通流的槽位排除 VIP。通用小包 UDP 进入 VIP 须满足 `<= 400B` 与 `@udp_vip_meter`（`12/min burst 6`）源限速；VIP 连接仅在 `ct bytes >= 8 MB && meta length > 800`（大包批量流）时清除 `0x100` 优先级位并保留原 NAT 线路，长时电竞与语音小包流全程不降阶。
 
-地址与邻居通过 ucode 的 rtnl 模块读取。健康探测每批最多七个并发请求。首次获得或更换租约须先探测成功。HTTP 探测失败率与移除 DNS 时间后的首字节延迟分开计算。内核选用最多六个 MPTCP 端点、最多五个额外子流，MP_JOIN 走源地址规则。
+地址与邻居通过 ucode 的 rtnl 模块读取。健康探测每波最多 11 个并发请求（波内 20ms 微错峰，连接超时 2s）。首次获得或更换租约须先探测成功。HTTP 探测失败率与移除 DNS 时间后的首字节延迟分开计算。内核选用最多六个 MPTCP 端点、最多五个额外子流，MP_JOIN 走源地址规则。
 
 **亲和性**
 
 - 锁定 `flow`（按流铺开）：每个新流选择一条线路，已建立连接沿用 conntrack 线路。代理出口由客户端手动选择的设备组及 `TW-HOME` 决定。
 
-## 设备（`mod/devices.uc`）
+## 设备与身份准入（`mod/identity.uc` & `mod/devices.uc`）
 
-首次建立档案时导入已配置及在线设备，以后使用持久档案认领。当前 DHCP 租约优先，同 IP 即使被未知设备租走，也不能沿用旧配对。无租约时使用已登记 MAC 的活动邻居，或由无线关联、近期 FDB 活动佐证的邻居。开机缺少邻居记录时，只向已连接设备上次使用的本地地址查询，并依照内核实际学到的 MAC 放行。DHCP 热插拔先写 tmpfs 观察记录，再请求调谐。两张 nft 表的 admission 集合在同一事务生效。
+首次建立档案时导入已配置及在线设备，以后使用持久档案认领或交叉认证。当前 DHCP 租约优先，同 IP 即使被未知设备租走，也不能沿用旧配对。无租约时使用已登记 MAC 的活动邻居，或由无线关联、近期 FDB 活动佐证的邻居。开机缺少邻居记录时，只向已连接设备上次使用的本地地址查询，并依照内核实际学到的 MAC 放行。
+
+DHCP 热插拔（`bin/dhcp.uc`）先写 tmpfs 观察记录；若该 MAC 已建档且非 `block`，立即调用 `identity.fast_admit()` 在 `<80ms` 内原子更新 `inet prism` 与 `inet prism_guard` 的 `@verified_pairs`（无需等待完整调谐），随后异步请求 `reconcile` 完成完整指纹与配置收敛（并自动清理超过 7 天的未建档 `dhcp_obs`/`lan_names` 缓存）。`kernel.apply` 在 `identity` 锁内调用无锁 `fresh_pairs()` 同步最新配对，彻底消除调谐途中的 TOCTOU 覆盖窗口；多 MAC 档案在视图中输出全部活跃 IPv4（`ips`）供流表与速率聚合。
 
 设备就是 MAC。地址、主机名、接入方式每次现查（DHCP 租约 + 邻居表 + hostapd），
 所以换了地址，名字和策略都还在。
@@ -136,15 +138,15 @@ VIP 选举考虑首字节时间、探测失败及收发负载。有其他健康�
 ## DNS
 
 ```
-客户端 → dnsmasq(:53, DHCP 主机名) → SmartDNS(127.0.0.1:6053)
+客户端 → dnsmasq(:53, DHCP 主机名) → SmartDNS(127.0.0.1:6053, 全局 speed-check-mode none)
    任意时刻（fail-closed）:
-     cn 域名表 → 国内 DoH（证书校验），答案写入 @domestic4_dns
-     其余       → 隧道 DNS(127.0.0.1:5553)
+     cn 域名表       → 国内双厂商 DoH（阿里云 + DNSPod 证书校验，fastest-response，经 weave_out 多线出站），答案写入 @domestic4_dns
+     其余            → 隧道 DNS(127.0.0.1:5553)
      tunnel-domains.list → 走默认组，答案写入 nft @tunnel4_dns
+     代理中继入口域名 → 走 cn 国内 DoH 直解（不写 nftset，对齐 Mihomo proxy-server-nameserver 并在隧道冷启动前离线可解）
 ```
 
-永不使用明文 UDP/53 上游（这里会被劫持）。portal 未认证时 DoH 证书校验会失败，
-属预期，认证后恢复。AAAA 与 HTTPS(65) 记录强制 SOA；LAN 的 IPv6 转发直接 reject。
+永不使用明文 UDP/53 上游，并永久锁定 `speed-check-mode none`（杜绝 SmartDNS 对境外解析结果直发路由器未标记 TCP/ICMP 测速包）。portal 未认证时 DoH 证书校验会失败，属预期，认证后恢复。AAAA 与 HTTPS(65) 记录强制 SOA；LAN 的 IPv6 转发直接 reject。
 
 ## API 与页面
 
@@ -153,7 +155,7 @@ prismd 发布 ubus 对象 `prism`，uhttpd 经 `/ubus` 暴露，ACL 在
 
 | 方法 | 权限 | 内容 |
 |---|---|---|
-| `status` `series` `events` `doctor` `tunnel` `devices` `rules` `led_view` | 局域网内免登录 | 站点/线路/负载/图样、历史曲线、事件、体检、中继、设备与速率、分类规则及实时命中、LED 状态 |
+| `status` `series` `events` `diagnostics` `doctor` `tunnel` `devices` `rules` `led_view` | 局域网内免登录 | 站点/线路/负载/图样、历史曲线、事件、1h/24h 诊断汇总、体检、中继（含 `tw_home_choices`）、设备与速率、分类规则及实时命中、LED 状态 |
 | `config` `connections` | 登录 | 可调参数及取值范围；活跃直连/隧道流列表（带单调采样时间戳，需鉴权） |
 | `reconcile` `configure` `relogin` `select` `device` `remember` `forget` `claim` `reload` `led_demo` `led_color` | 登录 | 触发一轮、改参数、重登 portal、切换中继、设备改名/改去向/认领、记住/忘记网络、重载配置、LED 控制 |
 
@@ -167,11 +169,11 @@ prismd 发布 ubus 对象 `prism`，uhttpd 经 `/ubus` 暴露，ACL 在
 ```
 /etc/config/prism                全部可调参数（完整清单与默认值见 lib/config.uc）
 /etc/hotplug.d/dhcp/50-prism     DHCP 事件入口（调用 bin/dhcp.uc 记录指纹并触发协调）
-/etc/prism/guard.nft             持久化的独立 fail-closed 防护规则（fw4 ruleset-post 包含）
+/etc/prism/guard.nft             持久化的静态 fail-closed 防护策略（末尾包含运行时 `/tmp/prism/guard-pairs[.]nft`）
 /etc/prism/lists/*.list          domestic4 / tunnel4 / tunnel-domains，纯数据
 /etc/prism/provision.json        本机应有的 UCI 值、IRQ 亲和、AQL 限制
 /etc/prism/relays.json           中继（600）  controller.secret  portal.secret
-/etc/prism/state/                运行持久态：profiles.json、device_relays.json、sites
+/etc/prism/state/                运行持久态：profiles.json、device_relays.json、clock.anchor（7d 无 RTC 冷启动时钟锚）
 /usr/share/prism/prism.uc        CLI + 流水线
 /usr/share/prism/prismd.uc       守护进程
 /usr/share/prism/bin/            dhcp.uc（DHCP 热插拔） lan_probe.lua（LAN 名称探测）
@@ -180,7 +182,7 @@ prismd 发布 ubus 对象 `prism`，uhttpd 经 `/ubus` 暴露，ACL 在
 /usr/share/prism/portal/         portal 插件（导出 address() 与 login_cmd(dev, secret, ip)）
 /usr/share/prism/tpl/prism.nft.ut   nft 骨架模板
 /www/prism/                      模块化前端控制台（index.html + css/ + js/）
-/tmp/prism/                      运行态：state.json status.json doctor.json pattern.json guard.nft
+/tmp/prism/                      运行态：state.json status.json doctor.json pattern.json vip.at guard.nft guard-pairs.nft
                                  events.log dhcp_obs/ 以及渲染产物 smartdns.conf mihomo.yaml ruleset.nft
 ```
 
@@ -239,7 +241,7 @@ prism provision [--dry]
 | 上行 | 上联口 `wan` 出口 | 链路的 95% | 队列本来就在我们这里，交给 fq_codel 管 |
 | 下行 | LAN 桥 `br-lan` 出口 | 链路的 90% | 队列本来会堆在上游交换机里，我们管不到。把转发给 LAN 的流量压到略低于线速，发送方会在那条队列堆起来之前先慢下来 |
 
-每个方向按 20/50/30 分配 HTB 保底份额，各类均可借到该方向的总速率。HTB 信用约为四毫秒。fq_codel 的目标延迟为 2/5/5 ms，队列内存上限为 2 MiB / 4 MiB / 4 MiB（`1:10` 上限 512 包且仅接纳 `<= 1500B` VIP 包与小交互包）。四秒采集一次 class 的字节与 overlimits，以及叶子队列的 drops。LAN 桥整形只覆盖实际发往该桥的包。
+每个方向按 20/50/30 分配 HTB 保底份额，各类均可借到该方向的总速率。HTB 信用约为四毫秒。fq_codel 的目标延迟为 2/5/5 ms，队列内存上限为 2 MiB / 4 MiB / 4 MiB（`1:10` 上限 512 包，仅接纳 `<= 1500B` VIP 包、`SYN|FIN|RST <= 128B` TCP 控制帧、DNS/ICMP 与非 80/443 小 UDP 包，杜绝同流 TCP 乱序；`@relay_ports` 多路复用 UDP 代理隧道豁免 `64 MB -> 1:30` 降阶，常驻 `1:20`）。在 LAN 下行侧（`acct_lan_down`），按 `hostapd` RFC 8325 `qos_map_set` 将 `1:10 <=512B` 标为 `EF`（`AC_VO`）、`1:10 >512B` 标为 `CS4`（`AC_VI`）、`1:30` 标为 `0x01`（RFC 8622 `LE` → `AC_BK`），不改动 WAN 出站 DSCP；`forward` 双向对称钳制 `SYN`/`SYN+ACK` MSS（1440）；10/100M 链路上将 `wan`/`vwan*` `gso_max_size` 钳制为 `4500B`、`eth0`/`wan` GRO 与 `br-lan` GSO 钳制为 `9000B`（千兆自动恢复 `65536B`）。整机通过 `provision.json` 与 `99-prism.conf` 停用 `fullcone`、WAN 侧非 DHCP 暴露规则及 `packet_steering`/`bridger`/`autoreboot`/`arpbind` 冲突服务（同步移除 `/etc/hotplug.d/iface/50-arpbind` 与残留 `clsact` 队列，配置 `203.107.6.88` 纯 IPv4 备援 NTP、`use_dhcp=0` 与按射频独立的 Wi-Fi 固件假死自愈），关闭 `/tmp` 核心转储（`core_pattern=|/bin/false`），显式配置 `tcp_mem = 40/56/80 MiB`、`tcp_rmem/wmem` 上限 `3/2 MiB`、`tcp_slow_start_after_idle = 0` 与 `tcp_notsent_lowat = 32768`，并对 `eth0`/`wifi.ap` 施加单跳 CPU1–3 RPS、`eth0` 按核 XPS 与幂等 Wi-Fi 6 AQL（`aql_threshold = 6000 us`）。四秒采集一次 class 的字节与 overlimits，以及叶子队列的 drops。LAN 桥整形只覆盖实际发往该桥的包。
 
 此前版本在此站点的实测（下载占满铜线时，从空闲线路新建连接）：
 
