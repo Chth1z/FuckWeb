@@ -63,7 +63,7 @@ config dns 'dns'
 	option ads '1'
 	list cn_upstream 'https://223.5.5.5/dns-query dns.alidns.com'
 	list cn_upstream 'https://223.6.6.6/dns-query dns.alidns.com'
-	list cn_upstream 'https://1.12.12.12/dns-query doh.pub'
+	list cn_upstream 'https://120.53.53.53/dns-query doh.pub'
 
 config shaper 'shaper'
 	option mode 'auto'

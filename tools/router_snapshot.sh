@@ -37,7 +37,7 @@ echo "--- udp53 to TEST-NET (reply means the network intercepts 53)"; nslookup w
 echo "--- udp53 alidns"; nslookup www.taobao.com 223.5.5.5 2>&1 | tail -n 5
 echo "--- ali doh verify"; curl -4 -m 8 -sS -o /dev/null -w "http=%{http_code} verify=%{ssl_verify_result} t=%{time_total}\n" --resolve dns.alidns.com:443:223.5.5.5 "https://dns.alidns.com/resolve?name=www.taobao.com&type=A" 2>&1
 echo "--- ali doh issuer"; curl -4 -m 8 -skv -o /dev/null --resolve dns.alidns.com:443:223.5.5.5 "https://dns.alidns.com/resolve?name=www.taobao.com&type=A" 2>&1 | grep -iE "issuer|subject|SSL connection" 
-echo "--- dnspod doh"; curl -4 -m 8 -sS -o /dev/null -w "http=%{http_code} verify=%{ssl_verify_result} t=%{time_total}\n" --resolve doh.pub:443:1.12.12.12 "https://doh.pub/dns-query?name=www.taobao.com&type=A" 2>&1
+echo "--- dnspod doh"; curl -4 -m 8 -sS -o /dev/null -w "http=%{http_code} verify=%{ssl_verify_result} t=%{time_total}\n" --resolve doh.pub:443:120.53.53.53 "https://doh.pub/dns-query?name=www.taobao.com&type=A" 2>&1
 echo "--- ali dot 853"; sh -c "echo | openssl s_client -connect 223.5.5.5:853 -servername dns.alidns.com 2>&1 | grep -iE \"issuer|verify return\"" 2>&1'
 cap tc 'tc -s qdisc show; echo; tc -s class show dev wan'
 cap sysctl 'sysctl -a 2>/dev/null | grep -E "tcp_congestion|available_congestion|multipath|conntrack_max|conntrack_count|ip_forward |\.all\.|\.default\.|\.wan\.|tcp_fastopen|default_qdisc|somaxconn"'

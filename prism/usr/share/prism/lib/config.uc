@@ -74,7 +74,7 @@ const SCHEMA = {
 		cn_upstream: [
 			"https://223.5.5.5/dns-query dns.alidns.com",
 			"https://223.6.6.6/dns-query dns.alidns.com",
-			"https://1.12.12.12/dns-query doh.pub",
+			"https://120.53.53.53/dns-query doh.pub",
 		],
 		ads: 1,
 		cache_size: 4096,
