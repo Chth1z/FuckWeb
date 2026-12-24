@@ -2,14 +2,14 @@
  * PRISM 5.0 — Bootstrap, 4-Tab Router & Differential Polling Engine
  * ============================================================================ */
 
-import { S, UI_VERSION, fmtRate, fmtClock } from './state.js?v=6.1.1';
-import { $, $$, toast, setTxt, setCls, setTitle } from './dom.js?v=6.1.1';
-import { callBatch, call, write, clearSession, openLoginModal, closeLoginModal, submitLogin, updateAuthButton, setAuthCallback } from './api.js?v=6.1.1';
-import { initPrismCanvas, markPrismDirty, renderPrismNow } from './canvas/prism.js?v=6.1.1';
-import { renderOverview } from './views/overview.js?v=6.1.1';
-import { renderBlueprint, bindBlueprintEvents, startBlueprintAnim, stopBlueprintAnim } from './views/blueprint.js?v=6.1.1';
-import { renderSpectrum, bindSpectrumEvents, startSpectrumAnim, stopSpectrumAnim } from './views/spectrum.js?v=6.1.1';
-import { renderClients, bindClientsEvents } from './views/clients.js?v=6.1.1';
+import { S, UI_VERSION, fmtRate, fmtClock } from './state.js?v=6.1.2';
+import { $, $$, toast, setTxt, setCls, setTitle } from './dom.js?v=6.1.2';
+import { callBatch, call, write, clearSession, openLoginModal, closeLoginModal, submitLogin, updateAuthButton, setAuthCallback } from './api.js?v=6.1.2';
+import { initPrismCanvas, markPrismDirty, renderPrismNow } from './canvas/prism.js?v=6.1.2';
+import { renderOverview } from './views/overview.js?v=6.1.2';
+import { renderBlueprint, bindBlueprintEvents, startBlueprintAnim, stopBlueprintAnim } from './views/blueprint.js?v=6.1.2';
+import { renderSpectrum, bindSpectrumEvents, startSpectrumAnim, stopSpectrumAnim } from './views/spectrum.js?v=6.1.2';
+import { renderClients, bindClientsEvents } from './views/clients.js?v=6.1.2';
 
 let fastTimer = null;
 let slowTimer = null;
@@ -57,9 +57,12 @@ function renderHeartbeat() {
   }
   if (ft) {
     if (info.state === 'offline') {
-      setTxt(ft, `offline · ${info.ageSec}s`);
+      const dur = S.heartbeat.lastOkAt > 0 ? ` · ${info.ageSec}s` : '';
+      setTxt(ft, `offline${dur}`);
       setCls(ft, 'ft-link c-crimson t-strong');
-      setTitle(ft, `路由器心跳中斷 ${info.ageSec}s（連續失敗 ${info.failCount} 次${info.lastError ? ' · ' + info.lastError : ''}）`);
+      setTitle(ft, S.heartbeat.lastOkAt > 0
+        ? `路由器心跳中斷 ${info.ageSec}s（連續失敗 ${info.failCount} 次${info.lastError ? ' · ' + info.lastError : ''}）`
+        : `無法連線路由器服務（連續失敗 ${info.failCount} 次${info.lastError ? ' · ' + info.lastError : ''}）`);
     } else if (info.state === 'stale') {
       const lag = info.backendLagSec >= 15 && info.ageSec < STALE_AFTER_SEC ? `daemon ${info.backendLagSec}s` : `${info.ageSec}s`;
       setTxt(ft, `stale · ${lag}`);
@@ -75,9 +78,11 @@ function renderHeartbeat() {
 
   if (pill) {
     if (info.state === 'offline') {
-      setTxt(pill, `LINK · OFFLINE ${info.ageSec}s`);
+      setTxt(pill, S.heartbeat.lastOkAt > 0 ? `LINK · OFFLINE ${info.ageSec}s` : 'LINK · OFFLINE');
       setCls(pill, 'st-badge depleted clickable');
-      setTitle(pill, `無法連線路由器（${info.ageSec}s 未回應 · 失敗 ${info.failCount} 次），點擊前往折射頁`);
+      setTitle(pill, S.heartbeat.lastOkAt > 0
+        ? `無法連線路由器（${info.ageSec}s 未回應 · 失敗 ${info.failCount} 次），點擊前往折射頁`
+        : `無法連線路由器服務（失敗 ${info.failCount} 次），點擊前往折射頁`);
     } else if (info.state === 'stale') {
       const lag = info.backendLagSec >= 15 && info.ageSec < STALE_AFTER_SEC ? `${info.backendLagSec}s` : `${info.ageSec}s`;
       setTxt(pill, `LINK · STALE ${lag}`);

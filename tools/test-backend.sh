@@ -165,6 +165,14 @@ assert(gp && gp.pairs_text && index(gp.pairs_text, pair_str) >= 0, "guard.plan f
 store.profiles = filter(store.profiles, (p) => p.uid != "fast_test");
 id.save_store(store);
 fs.unlink(config.path("guard.nft"));
+// Verify core.event() >256KB atomic rotation executes cleanly under ucode -S (no forward-ref crash).
+let ev_log = core.RUN + "/events.log", seed = [];
+for (let i = 0; i < 6500; i++) push(seed, sprintf("%d TEST line %05d padding-0123456789abcdef", 1790000000 + i, i));
+assert(fs.writefile(ev_log, join("\n", seed) + "\n") > 256000);
+core.event("ROTATE_OK verified");
+let ev_st = fs.stat(ev_log), ev_txt = fs.readfile(ev_log) ?? "";
+assert(ev_st && ev_st.size > 100000 && ev_st.size < 200000 && index(ev_txt, "ROTATE_OK verified") >= 0, "core.event rotation failed");
+fs.unlink(ev_log);
 print("FAST_ADMIT_AND_GUARD_HEAL_OK\n");
 '
 # Construct a 4097-byte (4096 + trailing newline) /connections fixture to guard

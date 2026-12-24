@@ -5,7 +5,7 @@ import * as fs from "fs";
 import * as ulog from "log";
 import { md5 } from "digest";
 
-export const VERSION = "6.1.1";
+export const VERSION = "6.1.2";
 export const SHARE = fs.dirname(sourcepath(0, true));
 export const RUN = getenv("PRISM_RUN") ?? "/tmp/prism";
 export const ETC = getenv("PRISM_ETC") ?? "/etc/prism";
@@ -55,6 +55,25 @@ export function err(fmt, ...args) {
 		ulog.ulog(ulog.LOG_ERR, "%s", msg);
 };
 
+export function write_atomic(path, data, mode) {
+	let c = clock(true);
+	let tmp = sprintf("%s.tmp.%d.%d", path, c[0], c[1]);
+	if (fs.writefile(tmp, data) !== length(data)) {
+		err("incomplete write to %s", tmp);
+		fs.unlink(tmp);
+		return false;
+	}
+	if (mode != null && !fs.chmod(tmp, mode)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	if (fs.rename(tmp, path) != true) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
+};
+
 // A state transition worth keeping. A pass that changes nothing logs nothing.
 export function event(fmt, ...args) {
 	let msg = sprintf(fmt, ...args);
@@ -63,16 +82,21 @@ export function event(fmt, ...args) {
 		return;
 	}
 	ulog.ulog(ulog.LOG_NOTICE, "%s", msg);
-	let path = RUN + "/events.log";
-	let st = fs.stat(path);
-	if (st && st.size > 256000) {
-		let keep = filter(split(fs.readfile(path) ?? "", "\n"), (l) => length(l));
-		write_atomic(path, join("\n", slice(keep, int(length(keep) / 2))) + "\n");
+	try {
+		let path = RUN + "/events.log";
+		let st = fs.stat(path);
+		if (st && st.size > 256000) {
+			let keep = filter(split(fs.readfile(path) ?? "", "\n"), (l) => length(l));
+			write_atomic(path, join("\n", slice(keep, int(length(keep) / 2))) + "\n");
+		}
+		let f = fs.open(path, "a");
+		if (f) {
+			f.write(sprintf("%d %s\n", time(), msg));
+			f.close();
+		}
 	}
-	let f = fs.open(path, "a");
-	if (f) {
-		f.write(sprintf("%d %s\n", time(), msg));
-		f.close();
+	catch (e) {
+		err("event log: %s", e.message ?? e);
 	}
 };
 
@@ -218,25 +242,6 @@ export function lines(path) {
 			push(out, line);
 	}
 	return out;
-};
-
-export function write_atomic(path, data, mode) {
-	let c = clock(true);
-	let tmp = sprintf("%s.tmp.%d.%d", path, c[0], c[1]);
-	if (fs.writefile(tmp, data) !== length(data)) {
-		err("incomplete write to %s", tmp);
-		fs.unlink(tmp);
-		return false;
-	}
-	if (mode != null && !fs.chmod(tmp, mode)) {
-		fs.unlink(tmp);
-		return false;
-	}
-	if (fs.rename(tmp, path) != true) {
-		fs.unlink(tmp);
-		return false;
-	}
-	return true;
 };
 
 export function utf8_trunc(s, max_bytes) {

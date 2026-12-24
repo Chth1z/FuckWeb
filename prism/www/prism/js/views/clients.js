@@ -2,9 +2,9 @@
  * PRISM — View 04: Merged Wide Device Policy Matrix & Live Flows Explorer
  * ============================================================================ */
 
-import { S, desatObsidianRgb, opticalLoad, fmtRate, fmtRateCompact, fmtBytes } from '../state.js?v=6.1.1';
-import { $, $$, el, setTxt, setCls, setTitle, setVar, setStyleProp } from '../dom.js?v=6.1.1';
-import { write, openLoginModal } from '../api.js?v=6.1.1';
+import { S, desatObsidianRgb, opticalLoad, fmtRate, fmtRateCompact, fmtBytes } from '../state.js?v=6.1.2';
+import { $, $$, el, setTxt, setCls, setTitle, setVar, setStyleProp } from '../dom.js?v=6.1.2';
+import { write, openLoginModal } from '../api.js?v=6.1.2';
 
 const POLICIES = ['auto', 'game', 'direct', 'tunnel', 'block'];
 const POLICY_META = {

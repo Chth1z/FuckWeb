@@ -2,9 +2,9 @@
  * PRISM — View 02: Kernel Routing Architecture, Proportional Classify & Ribbons
  * ============================================================================ */
 
-import { S, UI_VERSION, LOCKED_SPECS, EDITABLE_SPECS, SPECTRUM_STOPS, spectralColor, mixWhiteRgb, desatObsidianRgb, fmtRate, fmtRateCompact, fmtBytes, fmtPkts, fmtClock, fmtDuration } from '../state.js?v=6.1.1';
-import { $, $$, el, toast, renderSegMeter, renderStrandSpectrumBar, renderSessionLog, eventTagColor, setTxt, setCls, setTitle, setVar } from '../dom.js?v=6.1.1';
-import { write, call, callBatch, openLoginModal } from '../api.js?v=6.1.1';
+import { S, UI_VERSION, LOCKED_SPECS, EDITABLE_SPECS, SPECTRUM_STOPS, spectralColor, mixWhiteRgb, desatObsidianRgb, fmtRate, fmtRateCompact, fmtBytes, fmtPkts, fmtClock, fmtDuration } from '../state.js?v=6.1.2';
+import { $, $$, el, toast, renderSegMeter, renderStrandSpectrumBar, renderSessionLog, eventTagColor, setTxt, setCls, setTitle, setVar } from '../dom.js?v=6.1.2';
+import { write, call, callBatch, openLoginModal } from '../api.js?v=6.1.2';
 
 let drawerOpen = false;
 let rafId = null;

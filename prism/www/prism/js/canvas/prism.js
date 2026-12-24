@@ -5,8 +5,8 @@
  * bands (no curves, no core lines, no particles), zero shadowBlur lag.
  * ============================================================================ */
 
-import { S, spectralColor, parseRgb, mixWhiteRgb, desatObsidianRgb, fmtRate } from '../state.js?v=6.1.1';
-import { $ } from '../dom.js?v=6.1.1';
+import { S, spectralColor, parseRgb, mixWhiteRgb, desatObsidianRgb, fmtRate } from '../state.js?v=6.1.2';
+import { $ } from '../dom.js?v=6.1.2';
 
 let rafId = null;
 let needsRedraw = true;
